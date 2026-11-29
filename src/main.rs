@@ -8,6 +8,7 @@ mod scanner;
 mod scheduler;
 mod signal;
 mod state;
+mod ui;
 mod utils;
 mod video;
 mod webp_mux;
@@ -20,17 +21,18 @@ use config::{
 };
 use crossbeam_channel::{Receiver, bounded, unbounded};
 use ffmpeg::{check_ffmpeg, detect_hardware_capabilities, parse_encoder_arg, resolve_encoder_type};
-use logging::{LogLevel, log_always, log_error, log_info, set_log_level};
-use model::{ConversionStats, MediaItem, MediaStats, ProcessResult};
+use logging::{ColorMode, LogLevel, set_json_mode, set_log_level};
+use model::{ConversionStats, JsonReportContext, MediaItem, MediaStats, ProcessResult};
 use scanner::scan_media_streaming;
-use scheduler::{VideoJobOptions, run_video_pool};
+use scheduler::{VideoJobOptions, resolve_video_pool_shape, run_video_pool};
 use signal::{install_signal_handlers, is_shutdown_requested};
 use state::StateCache;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use utils::{format_size, get_image_output_path, get_output_path};
+use ui::{StartupBanner, Ui, UiConfig};
+use utils::{format_duration, get_image_output_path, get_output_path, is_network_filesystem};
 
 /// Video & image compression tool - hardware-accelerated perceptual H.265 compression & WebP conversion
 #[derive(Parser, Debug)]
@@ -80,6 +82,26 @@ struct Args {
     /// Log verbosity level (quiet, info, debug)
     #[arg(long, default_value = "info")]
     log_level: String,
+
+    /// Quiet mode: suppress normal stdout output (shorthand for --log-level quiet; errors still print to stderr)
+    #[arg(short = 'q', long, default_value = "false")]
+    quiet: bool,
+
+    /// Control ANSI color output (auto, always, never)
+    #[arg(long, default_value = "auto")]
+    color: String,
+
+    /// Disable live multi-line TTY progress dashboard
+    #[arg(long, default_value = "false")]
+    no_progress: bool,
+
+    /// Print individual skipped files (by default skipped items are folded into live counters and final breakdown)
+    #[arg(long, default_value = "false")]
+    show_skipped: bool,
+
+    /// Emit machine-readable JSON summary to stdout (suppresses human-readable stdout logs)
+    #[arg(long, default_value = "false")]
+    json: bool,
 
     /// Optional persistent skip-cache file to avoid re-probing unchanged skipped files
     #[arg(long)]
@@ -155,10 +177,11 @@ fn run_image_pool(
     work_rx: Receiver<PathBuf>,
     num_workers: usize,
     state_cache: Option<Arc<StateCache>>,
+    ui: Arc<Ui>,
 ) -> MediaStats {
     let mut stats = MediaStats::default();
     let workers_count = num_workers.max(1);
-    log_info(&format!("图片处理线程池启动 ({} 线程)", workers_count));
+    ui.set_image_pool_active(workers_count);
 
     let (result_tx, result_rx) = unbounded::<(PathBuf, Result<ProcessResult>)>();
 
@@ -181,38 +204,20 @@ fn run_image_pool(
     drop(work_rx);
     drop(result_tx);
 
-    let mut count = 0usize;
     while let Ok((image_path, process_result)) = result_rx.recv() {
-        count += 1;
         match process_result {
             Ok(ProcessResult::Converted(file_stats)) => {
-                stats.record_converted(file_stats);
-                log_info(&format!(
-                    "[图片 {}] ✓ {} ({} -> {}, {:.1}% 压缩)",
-                    count,
-                    image_path.display(),
-                    format_size(file_stats.input_size),
-                    format_size(file_stats.output_size),
-                    file_stats.savings_percent()
-                ));
+                stats.record_converted(&file_stats);
+                ui.report_image_converted(&image_path, &file_stats);
             }
             Ok(ProcessResult::Skipped(reason)) => {
-                stats.record_skipped();
-                log_info(&format!(
-                    "[图片 {}] - 跳过: {} ({})",
-                    count,
-                    image_path.display(),
-                    reason
-                ));
+                stats.record_skipped_reason(&reason);
+                ui.report_image_skipped(&image_path, &reason);
             }
             Err(e) => {
-                stats.record_failed();
-                log_error(&format!(
-                    "[图片 {}] ✗ 失败: {} ({})",
-                    count,
-                    image_path.display(),
-                    e
-                ));
+                let err_msg = e.to_string();
+                stats.record_failed_detail("image", image_path.clone(), err_msg.clone());
+                ui.report_image_failed(&image_path, &err_msg);
             }
         }
     }
@@ -220,30 +225,27 @@ fn run_image_pool(
     for worker in workers {
         let _ = worker.join();
     }
+    ui.set_image_pool_done();
     stats
 }
 
-fn print_category_stats(label: &str, stats: &MediaStats) {
-    if stats.total_processed() == 0 {
-        return;
-    }
-    log_always(&format!(
-        "{}: 成功 {} | 跳过 {} | 失败 {}",
-        label, stats.successful, stats.skipped, stats.failed
-    ));
-    if stats.total_input_size > 0 {
-        log_always(&format!(
-            "  体积: {} -> {} ({:.1}% 节省)",
-            format_size(stats.total_input_size),
-            format_size(stats.total_output_size),
-            stats.savings_percent()
-        ));
-    }
+fn write_json_stdout(json: &str) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(json.as_bytes());
+    let _ = out.flush();
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    set_log_level(LogLevel::parse(&args.log_level)?);
+    let log_level = if args.quiet {
+        LogLevel::Quiet
+    } else {
+        LogLevel::parse(&args.log_level)?
+    };
+    let color_mode = ColorMode::parse(&args.color)?;
+
+    set_log_level(log_level);
+    set_json_mode(args.json);
     install_signal_handlers();
 
     if !args.input.exists() {
@@ -252,12 +254,14 @@ fn main() -> Result<()> {
 
     let requested_encoder = parse_encoder_arg(&args.encoder)?;
     let capabilities = detect_hardware_capabilities(requested_encoder)?;
-    let encoder_type = resolve_encoder_type(requested_encoder, &capabilities);
-    check_ffmpeg(encoder_type, &capabilities)?;
+    let (encoder_type, auto_cpu_fallback) = resolve_encoder_type(requested_encoder, &capabilities);
+    let runtime_info = check_ffmpeg(encoder_type, &capabilities)?;
 
     let video_jobs = resolve_video_jobs(encoder_type, &capabilities, args.jobs, args.serial);
     let concurrent_images = encoder_type.is_hardware() && !args.serial;
     let image_workers = resolve_image_workers(args.jobs, args.serial, concurrent_images);
+    let (hw_slots, video_workers, use_hw_slots) =
+        resolve_video_pool_shape(encoder_type, video_jobs, args.serial);
 
     let state_cache = match &args.state_file {
         Some(path) => {
@@ -265,68 +269,128 @@ fn main() -> Result<()> {
                 path,
                 build_cache_fingerprint(encoder_type, &args),
             )?;
-            log_info(&format!(
-                "已加载状态缓存: {} ({} 条记录)",
-                path.display(),
-                cache.len()
-            ));
             Some(Arc::new(cache))
         }
         None => None,
     };
 
-    log_info("视频/图片压缩工具 (硬件感知无损压缩模式)");
-    log_info(&format!("输入路径: {}", args.input.display()));
-    log_info("输出模式: 原子原地替换（视频->10-bit H.265 .mp4 / 图片->.webp，严格不大于原片）");
-    log_info(&format!("编码器: {}", encoder_type.display_name()));
-    log_info(&format!(
-        "感知目标: XPSNR >= {:.1} dB | 质量上限Q: {} | 最小净节省: {}%{}",
-        args.target_xpsnr,
-        args.max_crf,
-        args.min_compression_ratio,
-        if args.force {
-            " | 强制不跳过(已HEVC/低BPP也重编码评估)"
-        } else {
-            ""
-        }
-    ));
-    log_info(&format!(
-        "编码预设: {} | 音频目标: {} (兼容低码率自动直拷)",
-        args.preset,
-        if args.audio_bitrate == 0 {
-            "强制直拷".to_string()
-        } else {
-            format!("{}kbps AAC", args.audio_bitrate)
-        }
-    ));
+    let is_tty = io::stdout().is_terminal();
+    let color_enabled = !args.json && color_mode.should_color_stdout();
+    let live_progress =
+        is_tty && !args.no_progress && !args.json && !args.dry_run && log_level >= LogLevel::Info;
+
+    let ui = Ui::new(UiConfig {
+        input_root: args.input.clone(),
+        color: color_enabled,
+        live_progress,
+        show_skipped: args.show_skipped,
+        json: args.json,
+        quiet: log_level == LogLevel::Quiet,
+    });
+
+    let pipeline_label = if args.dry_run {
+        "单次流式扫描 (仅预览输出映射，不执行转码)".to_string()
+    } else if use_hw_slots && concurrent_images {
+        format!(
+            "异构并行 (视频 {} 硬件槽 / {} 工作线程 + 图片 {} 线程)",
+            hw_slots, video_workers, image_workers
+        )
+    } else if args.serial {
+        "串行模式 (视频 1 线程 → 图片 1 线程)".to_string()
+    } else {
+        format!(
+            "顺序流水线 (视频 {} 线程 → 图片 {} 线程)",
+            video_workers, image_workers
+        )
+    };
+
+    let audio_label = if args.audio_bitrate == 0 {
+        "强制直拷".to_string()
+    } else {
+        format!("{}kbps AAC (低码率直拷)", args.audio_bitrate)
+    };
+
+    let cache_label = args.state_file.as_ref().map(|p| {
+        let len = state_cache.as_deref().map(StateCache::len).unwrap_or(0);
+        format!("{} ({} 条已加载)", p.display(), len)
+    });
+
+    ui.print_startup_banner(&StartupBanner {
+        version: env!("CARGO_PKG_VERSION"),
+        input_display: args.input.display().to_string(),
+        is_network_fs: is_network_filesystem(&args.input),
+        ffmpeg_version: &runtime_info.ffmpeg_version,
+        encoder_label: encoder_type.display_name().to_string(),
+        encoder_detail: runtime_info.encoder_detail,
+        auto_cpu_fallback,
+        metric_label: runtime_info.metric_label,
+        target_xpsnr: args.target_xpsnr,
+        max_crf: args.max_crf,
+        min_compression_ratio: args.min_compression_ratio,
+        preset: &args.preset,
+        audio_label,
+        force: args.force,
+        pipeline_label,
+        cache_label,
+        dry_run: args.dry_run,
+    });
 
     if args.dry_run {
-        log_info("单次遍历扫描媒体文件中...\n");
         let (mut video_count, mut image_count) = (0usize, 0usize);
+        let style = ui.style();
         scan_media_streaming(&args.input, |item| match item {
             MediaItem::Video(path) => {
                 video_count += 1;
-                log_info(&format!(
-                    "[视频 {}] {} -> (dry run) {}",
-                    video_count,
-                    path.display(),
-                    get_output_path(&path).display()
-                ));
+                if !args.json && log_level >= LogLevel::Info {
+                    let src = ui.rel_path(&path);
+                    let dst = ui.rel_path(&get_output_path(&path));
+                    ui::write_stdout_line(&format!(
+                        "{} {} {} {}",
+                        style.cyan(&format!("[视频 {:>4}]", video_count)),
+                        src,
+                        style.dim("→"),
+                        style.green(&dst)
+                    ));
+                }
             }
             MediaItem::Image(path) => {
                 image_count += 1;
-                log_info(&format!(
-                    "[图片 {}] {} -> (dry run) {}",
-                    image_count,
-                    path.display(),
-                    get_image_output_path(&path).display()
-                ));
+                if !args.json && log_level >= LogLevel::Info {
+                    let src = ui.rel_path(&path);
+                    let dst = ui.rel_path(&get_image_output_path(&path));
+                    ui::write_stdout_line(&format!(
+                        "{} {} {} {}",
+                        style.cyan(&format!("[图片 {:>4}]", image_count)),
+                        src,
+                        style.dim("→"),
+                        style.green(&dst)
+                    ));
+                }
             }
         });
-        log_always(&format!(
-            "\n扫描完成: 共找到 {} 个视频文件, {} 个图片文件",
-            video_count, image_count
-        ));
+
+        if args.json {
+            let empty = ConversionStats::default();
+            let json = empty.to_json_report(&JsonReportContext {
+                input: &args.input.to_string_lossy(),
+                encoder: encoder_type.short_id(),
+                dry_run: true,
+                interrupted: false,
+                elapsed: ui.elapsed(),
+                discovered_videos: video_count,
+                discovered_images: image_count,
+            });
+            write_json_stdout(&json);
+        } else if log_level >= LogLevel::Info {
+            ui::write_stdout_line("");
+            ui::write_stdout_line(&format!(
+                "{} 共发现 {} 个视频，{} 个图片 {}",
+                style.bold_green("扫描完成:"),
+                video_count,
+                image_count,
+                style.dim(&format!("(耗时 {})", format_duration(ui.elapsed().as_secs_f64())))
+            ));
+        }
         return Ok(());
     }
 
@@ -346,28 +410,26 @@ fn main() -> Result<()> {
         max_concurrency: video_jobs,
         serial: args.serial,
         state_cache: state_cache.clone(),
+        ui: Arc::clone(&ui),
     };
+
+    let dashboard_guard = ui.start_live_dashboard();
 
     let mut results = ConversionStats::default();
     let (video_tx, video_rx) = bounded::<PathBuf>(CHANNEL_CAPACITY);
-    let video_discovered = Arc::new(AtomicUsize::new(0));
 
     let (image_tx, image_handle) = if concurrent_images {
-        log_info("开始单次流式扫描，视频(专用硬件)与图片(CPU)异构并行处理...\n");
         let (tx, rx) = bounded::<PathBuf>(CHANNEL_CAPACITY);
         let img_cache = state_cache.clone();
-        let handle = thread::spawn(move || run_image_pool(rx, image_workers, img_cache));
+        let img_ui = Arc::clone(&ui);
+        let handle = thread::spawn(move || run_image_pool(rx, image_workers, img_cache, img_ui));
         (Some(tx), Some(handle))
     } else {
-        log_info(&format!(
-            "开始单次流式扫描和处理 (视频并发: {}, 图片并发: {})...\n",
-            video_jobs, image_workers
-        ));
         (None, None)
     };
 
     let scan_input = args.input.clone();
-    let scan_discovered = video_discovered.clone();
+    let scan_ui = Arc::clone(&ui);
     let scan_handle = thread::spawn(move || {
         let mut deferred_images = Vec::new();
         scan_media_streaming(&scan_input, |item| {
@@ -376,10 +438,11 @@ fn main() -> Result<()> {
             }
             match item {
                 MediaItem::Video(path) => {
-                    scan_discovered.fetch_add(1, Ordering::Relaxed);
+                    scan_ui.on_video_discovered();
                     let _ = video_tx.send(path);
                 }
                 MediaItem::Image(path) => {
+                    scan_ui.on_image_discovered();
                     if let Some(ref tx) = image_tx {
                         let _ = tx.send(path);
                     } else {
@@ -388,15 +451,11 @@ fn main() -> Result<()> {
                 }
             }
         });
+        scan_ui.on_scan_finished();
         deferred_images
     });
 
-    run_video_pool(
-        video_rx,
-        video_discovered,
-        &video_options,
-        &mut results.video,
-    )?;
+    run_video_pool(video_rx, &video_options, &mut results.video)?;
 
     let deferred_images = scan_handle.join().unwrap_or_default();
     if let Some(handle) = image_handle {
@@ -404,40 +463,33 @@ fn main() -> Result<()> {
             results.image = image_stats;
         }
     } else if !deferred_images.is_empty() && !is_shutdown_requested() {
-        log_info(&format!(
-            "\n=== 图片转换 ({} 个文件) ===",
-            deferred_images.len()
-        ));
         let (img_tx, img_rx) = unbounded::<PathBuf>();
         for path in deferred_images {
             let _ = img_tx.send(path);
         }
         drop(img_tx);
-        results.image = run_image_pool(img_rx, image_workers, state_cache);
+        results.image = run_image_pool(img_rx, image_workers, state_cache, Arc::clone(&ui));
     }
 
-    if is_shutdown_requested() {
-        log_always("\n收到中断信号，已优雅停止。");
-    }
+    drop(dashboard_guard);
 
-    let combined = results.combined();
-    log_always(&format!("\n{}", "=".repeat(50)));
-    log_always("转换完成!");
-    print_category_stats("视频", &results.video);
-    print_category_stats("图片", &results.image);
-    log_always(&format!(
-        "总计: 成功 {} | 跳过 {} | 失败 {}",
-        combined.successful, combined.skipped, combined.failed
-    ));
-    if combined.total_input_size > 0 {
-        log_always(&format!(
-            "总体积: {} -> {} ({:.1}% 节省)",
-            format_size(combined.total_input_size),
-            format_size(combined.total_output_size),
-            combined.savings_percent()
-        ));
+    let elapsed = ui.elapsed();
+    let interrupted = is_shutdown_requested();
+
+    if args.json {
+        let json = results.to_json_report(&JsonReportContext {
+            input: &args.input.to_string_lossy(),
+            encoder: encoder_type.short_id(),
+            dry_run: false,
+            interrupted,
+            elapsed,
+            discovered_videos: ui.video_discovered(),
+            discovered_images: ui.image_discovered(),
+        });
+        write_json_stdout(&json);
+    } else {
+        ui.print_summary(&results, elapsed, interrupted);
     }
-    log_always(&"=".repeat(50));
 
     Ok(())
 }

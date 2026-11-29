@@ -8,6 +8,7 @@ use crate::webp_mux;
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::Path;
+use std::time::Instant;
 
 /// Minimum size reduction (percent) required to actually replace the original.
 const MIN_GAIN_PERCENT: f64 = 5.0;
@@ -38,6 +39,7 @@ fn is_gif(path: &Path) -> bool {
 }
 
 pub fn process_image(input_path: &Path, state_cache: Option<&StateCache>) -> Result<ProcessResult> {
+    let started_at = Instant::now();
     let output_path = get_image_output_path(input_path);
     let preflight = match preflight_media_file(input_path, &output_path, state_cache, false)? {
         Ok(info) => info,
@@ -142,10 +144,11 @@ pub fn process_image(input_path: &Path, state_cache: Option<&StateCache>) -> Res
 
     atomic_replace_from_temp(temp_file, input_path, &output_path, &preflight.metadata)?;
 
-    Ok(ProcessResult::Converted(FileStats {
+    Ok(ProcessResult::Converted(FileStats::new(
         input_size,
         output_size,
-    }))
+        started_at.elapsed(),
+    )))
 }
 
 #[cfg(test)]

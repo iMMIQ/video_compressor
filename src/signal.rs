@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -42,6 +43,19 @@ pub struct SizeWatchdog<'a> {
     pub max_bytes: u64,
 }
 
+/// Real-time progress snapshot emitted during a full video encode.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LiveEncodeStats {
+    /// Encoded media timestamp in seconds (available from FFmpeg `-progress pipe:1`).
+    pub out_time_secs: Option<f64>,
+    /// Encoding speed multiplier relative to realtime (e.g. `4.8` for `4.8x`).
+    pub speed: Option<f64>,
+    /// Current bytes written to the output file.
+    pub written_bytes: u64,
+}
+
+pub type ProgressCallback = Arc<dyn Fn(LiveEncodeStats) + Send + Sync>;
+
 /// Outcome of a watched external command or two-stage pipeline.
 #[derive(Debug)]
 pub enum WatchedOutcome {
@@ -64,6 +78,84 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinH
     })
 }
 
+/// Parse an FFmpeg `HH:MM:SS.xxxxxx` timestamp string into seconds.
+fn parse_ffmpeg_hms(s: &str) -> Option<f64> {
+    let mut parts = s.trim().split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next()?.parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + sec;
+    (total.is_finite() && total >= 0.0).then_some(total)
+}
+
+/// Update `stats` from one `key=value` line of FFmpeg `-progress pipe:1`.
+/// Returns `true` when a progress frame (`progress=continue` or `progress=end`) completes.
+pub fn apply_ffmpeg_progress_line(line: &str, stats: &mut LiveEncodeStats) -> bool {
+    let Some((key, raw_val)) = line.trim().split_once('=') else {
+        return false;
+    };
+    let val = raw_val.trim();
+    match key.trim() {
+        "out_time_us" => {
+            if let Ok(us) = val.parse::<i64>()
+                && us >= 0
+            {
+                stats.out_time_secs = Some(us as f64 / 1_000_000.0);
+            }
+        }
+        "out_time" => {
+            if stats.out_time_secs.is_none()
+                && let Some(secs) = parse_ffmpeg_hms(val)
+            {
+                stats.out_time_secs = Some(secs);
+            }
+        }
+        "total_size" => {
+            if let Ok(bytes) = val.parse::<u64>() {
+                stats.written_bytes = bytes;
+            }
+        }
+        "speed" => {
+            let cleaned = val.trim_end_matches('x').trim();
+            if let Ok(sp) = cleaned.parse::<f64>()
+                && sp.is_finite()
+                && sp > 0.0
+            {
+                stats.speed = Some(sp);
+            }
+        }
+        "progress" => return true,
+        _ => {}
+    }
+    false
+}
+
+fn spawn_ffmpeg_progress_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cb: ProgressCallback,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let Some(p) = pipe else {
+            return Vec::new();
+        };
+        let mut reader = BufReader::new(p);
+        let mut line = String::new();
+        let mut stats = LiveEncodeStats::default();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if apply_ffmpeg_progress_line(&line, &mut stats) {
+                        cb(stats);
+                    }
+                }
+            }
+        }
+        Vec::new()
+    })
+}
+
 fn kill_and_reap_all(children: &mut [&mut Child]) {
     for child in children.iter_mut() {
         let _ = child.kill();
@@ -74,10 +166,12 @@ fn kill_and_reap_all(children: &mut [&mut Child]) {
 }
 
 /// Shared polling loop for 1-stage commands and 2-stage pipelines with SIGINT
-/// cancellation and optional real-time output size watchdog.
+/// cancellation, optional real-time output size watchdog, and optional file-size progress polling.
 fn wait_children_watched(
     children: &mut [&mut Child],
     watchdog: Option<SizeWatchdog<'_>>,
+    size_watch_path: Option<&Path>,
+    size_progress_cb: Option<&ProgressCallback>,
     context_msg: &str,
 ) -> Result<WaitOutcome> {
     let mut statuses: Vec<Option<ExitStatus>> = vec![None; children.len()];
@@ -111,14 +205,26 @@ fn wait_children_watched(
             anyhow::bail!("收到中断信号，已终止子进程");
         }
 
-        if let Some(wd) = watchdog
-            && tick.is_multiple_of(5)
-            && let Ok(meta) = std::fs::metadata(wd.watch_path)
-            && meta.len() >= wd.max_bytes
-        {
-            let written_bytes = meta.len();
-            kill_and_reap_all(children);
-            return Ok(WaitOutcome::SizeLimitExceeded(written_bytes));
+        if tick.is_multiple_of(5) {
+            let probe_path = watchdog.map(|w| w.watch_path).or(size_watch_path);
+            if let Some(p) = probe_path
+                && let Ok(meta) = std::fs::metadata(p)
+            {
+                let written_bytes = meta.len();
+                if let Some(wd) = watchdog
+                    && written_bytes >= wd.max_bytes
+                {
+                    kill_and_reap_all(children);
+                    return Ok(WaitOutcome::SizeLimitExceeded(written_bytes));
+                }
+                if let Some(cb) = size_progress_cb {
+                    cb(LiveEncodeStats {
+                        out_time_secs: None,
+                        speed: None,
+                        written_bytes,
+                    });
+                }
+            }
         }
 
         tick = tick.wrapping_add(1);
@@ -128,16 +234,22 @@ fn wait_children_watched(
 
 /// Run an external command while monitoring the global shutdown flag.
 pub fn run_command_cancellable(cmd: &mut Command, context_msg: &str) -> Result<Output> {
-    match run_command_watched(cmd, None, context_msg)? {
+    match run_command_watched_progress(cmd, None, None, None, false, context_msg)? {
         WatchedOutcome::Finished(out) => Ok(out),
         WatchedOutcome::SizeLimitExceeded { .. } => unreachable!(),
     }
 }
 
-/// Run an external command with optional real-time output size watchdog.
-pub fn run_command_watched(
+/// Run an external command with optional real-time output size watchdog and live progress reporting.
+/// When `parse_ffmpeg_progress` is true, `stdout` is parsed as FFmpeg `-progress pipe:1`.
+/// Otherwise, if `progress_cb` and `size_watch_path` (or `watchdog`) are provided, output file size
+/// is polled every 250ms.
+pub fn run_command_watched_progress(
     cmd: &mut Command,
     watchdog: Option<SizeWatchdog<'_>>,
+    size_watch_path: Option<&Path>,
+    progress_cb: Option<ProgressCallback>,
+    parse_ffmpeg_progress: bool,
     context_msg: &str,
 ) -> Result<WatchedOutcome> {
     if is_shutdown_requested() {
@@ -149,10 +261,23 @@ pub fn run_command_watched(
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().with_context(|| context_msg.to_string())?;
-    let stdout_handle = spawn_pipe_reader(child.stdout.take());
+    let stdout_handle = if parse_ffmpeg_progress
+        && let Some(cb) = progress_cb.clone()
+    {
+        spawn_ffmpeg_progress_reader(child.stdout.take(), cb)
+    } else {
+        spawn_pipe_reader(child.stdout.take())
+    };
     let stderr_handle = spawn_pipe_reader(child.stderr.take());
 
-    let wait_res = wait_children_watched(&mut [&mut child], watchdog, context_msg);
+    let poll_cb = (!parse_ffmpeg_progress).then_some(progress_cb).flatten();
+    let wait_res = wait_children_watched(
+        &mut [&mut child],
+        watchdog,
+        size_watch_path,
+        poll_cb.as_ref(),
+        context_msg,
+    );
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
 
@@ -170,11 +295,13 @@ pub fn run_command_watched(
 
 /// Run a two-stage OS pipe (`producer | consumer`) directly without a shell,
 /// safely handling filenames with spaces/quotes/unicode, SIGINT cancellation,
-/// and optional real-time output size watchdog.
-pub fn run_pipeline_watched(
+/// optional real-time output size watchdog, and optional output-size progress polling.
+pub fn run_pipeline_watched_progress(
     producer: &mut Command,
     consumer: &mut Command,
     watchdog: Option<SizeWatchdog<'_>>,
+    size_watch_path: Option<&Path>,
+    progress_cb: Option<ProgressCallback>,
     context_msg: &str,
 ) -> Result<WatchedOutcome> {
     if is_shutdown_requested() {
@@ -217,6 +344,8 @@ pub fn run_pipeline_watched(
     let wait_res = wait_children_watched(
         &mut [&mut prod_child, &mut cons_child],
         watchdog,
+        size_watch_path,
+        progress_cb.as_ref(),
         context_msg,
     );
     let prod_err = prod_err_handle.join().unwrap_or_default();
@@ -245,5 +374,33 @@ pub fn run_pipeline_watched(
                 stderr: combined_err,
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ffmpeg_progress_block_extracts_time_speed_and_size() {
+        let block = "\
+frame=480
+fps=144.2
+total_size=52428800
+out_time_us=16000000
+speed= 4.82x
+progress=continue
+";
+        let mut stats = LiveEncodeStats::default();
+        let mut fired = false;
+        for line in block.lines() {
+            if apply_ffmpeg_progress_line(line, &mut stats) {
+                fired = true;
+            }
+        }
+        assert!(fired);
+        assert_eq!(stats.written_bytes, 52_428_800);
+        assert!((stats.out_time_secs.unwrap() - 16.0).abs() < 1e-6);
+        assert!((stats.speed.unwrap() - 4.82).abs() < 1e-6);
     }
 }

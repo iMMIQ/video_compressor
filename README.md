@@ -18,6 +18,9 @@
 - **异构并行流水线**：
   - 硬件模式下（含 Jetson 与桌面 GPU）统一采用硬件编码槽解耦调度，视频硬件编码与 CPU 图片 WebP 转换并发执行
   - 单次流式扫描、SIGINT/SIGTERM 优雅退出、带配置指纹的增量跳过缓存（`--state-file`）
+- **零依赖现代终端体验**：
+  - **交互式实时进度面板**：TTY 下自动启用无闪烁底部多行状态栏（总进度条、各并发视频任务实时阶段与编码百分比/倍速/已写体积/ETA、图片吞吐率），非 TTY / 重定向日志自动降级为单行结构化输出
+  - **原子单行结果与高信噪比摘要**：消除并发日志交错；默认折叠高频跳过项（`--show-skipped` 可展开）；结束时统一汇总耗时、净释放空间、跳过原因分类与失败明细，并支持 `--json` 导出机器可读报告
 
 ## 依赖
 
@@ -55,6 +58,11 @@ make musl
 # 控制并发与增量缓存
 ./video_compressor -i /path/to/videos --jobs 2 --state-file ~/.cache/vc.state
 
+# 逐条展示跳过的文件 / 关闭交互进度条 / 输出 JSON 汇总报告（适合脚本与定时任务）
+./video_compressor -i /path/to/videos --show-skipped
+./video_compressor -i /path/to/videos --no-progress --color never
+./video_compressor -i /path/to/videos --json | jq .
+
 # 仅扫描不执行
 ./video_compressor -i /path/to/videos --dry-run
 ```
@@ -74,6 +82,11 @@ make musl
 | `--serial` | 强制串行处理 | `false` |
 | `--dry-run` | 仅扫描不执行 | `false` |
 | `--log-level` | 日志级别 (`quiet`/`info`/`debug`) | `info` |
+| `-q, --quiet` | 静默模式（`--log-level quiet` 快捷方式；错误仍输出到 stderr） | `false` |
+| `--color` | ANSI 颜色控制 (`auto`/`always`/`never`，自动遵循 `NO_COLOR`) | `auto` |
+| `--no-progress` | 关闭交互式终端底部多行实时进度面板 | `false` |
+| `--show-skipped` | 逐条输出跳过项（默认折叠进实时计数与结束分类统计） | `false` |
+| `--json` | 向 stdout 输出机器可读的 JSON 汇总报告（抑制人类可读日志） | `false` |
 | `--state-file` | 带配置指纹的增量跳过缓存文件 | 无 |
 | `-f, --force` (`--reencode-hevc`) | 强制不预跳过已是 HEVC/AV1/VP9 或低 BPP 的视频（仍严格保证输出小于原片） | `false` |
 

@@ -1,6 +1,5 @@
-use std::io::{self, Write};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Runtime log verbosity level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,11 +21,56 @@ impl LogLevel {
     }
 }
 
+/// Terminal ANSI color policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorMode {
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s.to_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            _ => anyhow::bail!("无效的颜色模式: {} (可选: auto, always, never)", s),
+        }
+    }
+
+    /// Resolve whether ANSI colors should be emitted on stdout.
+    pub fn should_color_stdout(self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => {
+                if std::env::var_os("NO_COLOR").is_some() {
+                    return false;
+                }
+                if std::env::var("CLICOLOR_FORCE").is_ok_and(|v| v != "0" && !v.is_empty()) {
+                    return true;
+                }
+                std::io::stdout().is_terminal()
+            }
+        }
+    }
+}
+
 static CURRENT_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Info as u8);
-static PRINT_LOCK: Mutex<()> = Mutex::new(());
+static JSON_MODE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_log_level(level: LogLevel) {
     CURRENT_LEVEL.store(level as u8, Ordering::Relaxed);
+}
+
+pub fn set_json_mode(enabled: bool) {
+    JSON_MODE.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_json_mode() -> bool {
+    JSON_MODE.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -38,34 +82,22 @@ pub fn current_level() -> LogLevel {
     }
 }
 
-/// Thread-safe line output to stdout (prevents interleaved lines from concurrent workers).
-pub fn log_info(msg: &str) {
-    if current_level() >= LogLevel::Info {
-        let _guard = PRINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = io::stdout().lock();
-        let _ = writeln!(out, "{}", msg);
-    }
-}
-
-/// Thread-safe debug output to stdout.
+/// Thread-safe, dashboard-aware debug output to stdout.
 pub fn log_debug(msg: &str) {
-    if current_level() >= LogLevel::Debug {
-        let _guard = PRINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = io::stdout().lock();
-        let _ = writeln!(out, "[DEBUG] {}", msg);
+    if !is_json_mode() && current_level() >= LogLevel::Debug {
+        crate::ui::write_stdout_line(&format!("[DEBUG] {}", msg));
     }
 }
 
-/// Thread-safe error output to stderr (always printed even in quiet mode).
-pub fn log_error(msg: &str) {
-    let _guard = PRINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut err = io::stderr().lock();
-    let _ = writeln!(err, "{}", msg);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Always print summary lines regardless of log level (unless quiet? Still useful for summaries).
-pub fn log_always(msg: &str) {
-    let _guard = PRINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{}", msg);
+    #[test]
+    fn color_mode_parses_valid_values_and_rejects_invalid() {
+        assert_eq!(ColorMode::parse("auto").unwrap(), ColorMode::Auto);
+        assert_eq!(ColorMode::parse("ALWAYS").unwrap(), ColorMode::Always);
+        assert_eq!(ColorMode::parse("never").unwrap(), ColorMode::Never);
+        assert!(ColorMode::parse("rgb").is_err());
+    }
 }

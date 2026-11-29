@@ -1,15 +1,82 @@
 use crate::config::{EncodeParams, EncoderType, HardwareCapabilities, QualityProfile};
 use crate::ffmpeg::{AudioPlan, VideoInfo, probe_duration, probe_has_audio};
-use crate::logging::{log_debug, log_info};
+use crate::logging::log_debug;
 use crate::signal::{
-    SizeWatchdog, WatchedOutcome, run_command_cancellable, run_command_watched,
-    run_pipeline_watched,
+    LiveEncodeStats, ProgressCallback, SizeWatchdog, WatchedOutcome, run_command_cancellable,
+    run_command_watched_progress, run_pipeline_watched_progress,
 };
+use crate::ui::{Ui, VideoStage};
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use tempfile::NamedTempFile;
+
+/// Per-file live progress reporter passed into full-encode backends.
+#[derive(Clone)]
+pub struct EncodeReporter {
+    pub ui: Arc<Ui>,
+    pub worker_id: usize,
+    pub input_path: PathBuf,
+    pub duration_secs: f64,
+    pub predicted_bytes: Option<u64>,
+}
+
+impl EncodeReporter {
+    pub fn mark_waiting_slot(&self) {
+        self.ui
+            .update_video_stage(self.worker_id, VideoStage::WaitingSlot);
+    }
+
+    pub fn mark_encoding_start(&self) {
+        self.ui.update_video_stage(
+            self.worker_id,
+            VideoStage::Encoding {
+                percent: None,
+                speed: None,
+                written_bytes: 0,
+                predicted_bytes: self.predicted_bytes,
+                eta_secs: None,
+            },
+        );
+    }
+
+    pub fn mark_remuxing(&self) {
+        self.ui
+            .update_video_stage(self.worker_id, VideoStage::Remuxing);
+    }
+
+    pub fn warn(&self, msg: &str) {
+        self.ui.report_warning(Some(&self.input_path), msg);
+    }
+
+    pub fn make_progress_cb(&self) -> ProgressCallback {
+        let ui = Arc::clone(&self.ui);
+        let worker_id = self.worker_id;
+        let duration = self.duration_secs;
+        let predicted_bytes = self.predicted_bytes;
+        Arc::new(move |st: LiveEncodeStats| {
+            let percent = st
+                .out_time_secs
+                .filter(|_| duration > 0.0)
+                .map(|t| ((t / duration) * 100.0).clamp(0.0, 99.9));
+            let eta_secs = match (st.out_time_secs, st.speed) {
+                (Some(t), Some(sp)) if duration > t && sp > 0.0 => Some((duration - t) / sp),
+                _ => None,
+            };
+            ui.update_video_stage(
+                worker_id,
+                VideoStage::Encoding {
+                    percent,
+                    speed: st.speed,
+                    written_bytes: st.written_bytes,
+                    predicted_bytes,
+                    eta_secs,
+                },
+            );
+        })
+    }
+}
 
 struct SlotState {
     in_use: usize,
@@ -22,6 +89,7 @@ struct SlotState {
 pub struct HwSlotPool {
     state: Mutex<SlotState>,
     cvar: Condvar,
+    ui: Option<Arc<Ui>>,
 }
 
 pub struct HwPermit<'a> {
@@ -29,6 +97,7 @@ pub struct HwPermit<'a> {
 }
 
 impl HwSlotPool {
+    #[cfg(test)]
     pub fn new(slots: usize) -> Self {
         Self {
             state: Mutex::new(SlotState {
@@ -36,6 +105,20 @@ impl HwSlotPool {
                 limit: slots.max(1),
             }),
             cvar: Condvar::new(),
+            ui: None,
+        }
+    }
+
+    pub fn with_ui(slots: usize, ui: Arc<Ui>) -> Self {
+        let cap = slots.max(1);
+        ui.set_hw_slots_limit(cap);
+        Self {
+            state: Mutex::new(SlotState {
+                in_use: 0,
+                limit: cap,
+            }),
+            cvar: Condvar::new(),
+            ui: Some(ui),
         }
     }
 
@@ -43,12 +126,25 @@ impl HwSlotPool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).limit
     }
 
+    #[allow(dead_code)]
     pub fn acquire(&self) -> HwPermit<'_> {
+        self.acquire_with_reporter(None)
+    }
+
+    pub fn acquire_with_reporter(&self, reporter: Option<&EncodeReporter>) -> HwPermit<'_> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_use >= st.limit
+            && let Some(rep) = reporter
+        {
+            rep.mark_waiting_slot();
+        }
         while st.in_use >= st.limit {
             st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.in_use += 1;
+        if let Some(ui) = &self.ui {
+            ui.on_hw_slot_acquired();
+        }
         HwPermit { pool: self }
     }
 
@@ -60,6 +156,9 @@ impl HwSlotPool {
         let target = st.in_use.min(observed_limit.saturating_sub(1)).max(1);
         if target < st.limit {
             st.limit = target;
+            if let Some(ui) = &self.ui {
+                ui.set_hw_slots_limit(st.limit);
+            }
         }
         st.limit
     }
@@ -69,6 +168,9 @@ impl Drop for HwPermit<'_> {
     fn drop(&mut self) {
         let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         st.in_use = st.in_use.saturating_sub(1);
+        if let Some(ui) = &self.pool.ui {
+            ui.on_hw_slot_released();
+        }
         self.pool.cvar.notify_all();
     }
 }
@@ -203,6 +305,7 @@ impl<'a> Encoder<'a> {
                 params,
                 None,
                 hw_slots,
+                None,
             )?
         } else {
             self.full_encode(
@@ -213,6 +316,7 @@ impl<'a> Encoder<'a> {
                 AudioPlan::None,
                 None,
                 hw_slots,
+                None,
             )?
         };
         match outcome {
@@ -221,7 +325,8 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// Full encode with optional real-time output size watchdog and hardware-slot gating.
+    /// Full encode with optional real-time output size watchdog, hardware-slot gating,
+    /// and live progress reporting.
     #[allow(clippy::too_many_arguments)]
     pub fn full_encode(
         &self,
@@ -232,6 +337,7 @@ impl<'a> Encoder<'a> {
         audio_plan: AudioPlan,
         max_bytes: Option<u64>,
         hw_slots: Option<&HwSlotPool>,
+        reporter: Option<&EncodeReporter>,
     ) -> Result<EncodeOutcome> {
         match self.kind {
             EncoderType::JetsonGst => self.jetson_full_encode(
@@ -242,6 +348,7 @@ impl<'a> Encoder<'a> {
                 audio_plan,
                 max_bytes,
                 hw_slots,
+                reporter,
             ),
             EncoderType::Gpu => self.gpu_encode(
                 input_path,
@@ -251,6 +358,7 @@ impl<'a> Encoder<'a> {
                 audio_plan,
                 max_bytes,
                 hw_slots,
+                reporter,
             ),
             _ => {
                 let (pre_args, video_args) = self.build_standard_ffmpeg_args(params);
@@ -265,6 +373,7 @@ impl<'a> Encoder<'a> {
                     output_path,
                     max_bytes,
                     slots,
+                    reporter,
                     &ctx,
                 )
             }
@@ -474,6 +583,7 @@ impl<'a> Encoder<'a> {
         audio_plan: AudioPlan,
         max_bytes: Option<u64>,
         hw_slots: Option<&HwSlotPool>,
+        reporter: Option<&EncodeReporter>,
     ) -> Result<EncodeOutcome> {
         let decode_args = self.build_gpu_decode_args(info, params.gpu_index);
         let using_cuda = !decode_args.is_empty();
@@ -487,13 +597,16 @@ impl<'a> Encoder<'a> {
             output_path,
             max_bytes,
             hw_slots,
+            reporter,
             "GPU编码失败",
         );
         match res {
             Ok(outcome) => Ok(outcome),
             Err(e) if using_cuda && !is_nvenc_session_limit_error(&e.to_string()) => {
-                if !params.fast_preview {
-                    log_info("  (NVDEC硬解不兼容此流，自动切回软解+NVENC硬编)");
+                if let Some(rep) = reporter {
+                    rep.warn("NVDEC硬解不兼容此流，自动切回软解+NVENC硬编");
+                } else if !params.fast_preview {
+                    log_debug("NVDEC硬解不兼容此流，自动切回软解+NVENC硬编");
                 }
                 let sw_video_args = self.build_gpu_video_args(params, false);
                 run_ffmpeg_watched(
@@ -505,6 +618,7 @@ impl<'a> Encoder<'a> {
                     output_path,
                     max_bytes,
                     hw_slots,
+                    reporter,
                     "GPU编码失败(软解回退)",
                 )
             }
@@ -619,6 +733,7 @@ impl<'a> Encoder<'a> {
         params: &EncodeParams,
         max_bytes: Option<u64>,
         hw_slots: Option<&HwSlotPool>,
+        reporter: Option<&EncodeReporter>,
     ) -> Result<EncodeOutcome> {
         let mut cmd = Command::new("gst-launch-1.0");
         cmd.args(["-q", "-e", "filesrc"])
@@ -668,9 +783,20 @@ impl<'a> Encoder<'a> {
         }
 
         let watchdog = make_watchdog(out_mkv, max_bytes);
+        let progress_cb = reporter.map(EncodeReporter::make_progress_cb);
         let outcome = {
-            let _permit = hw_slots.map(HwSlotPool::acquire);
-            run_command_watched(&mut cmd, watchdog, "Jetson GStreamer零拷贝硬编失败")?
+            let _permit = hw_slots.map(|p| p.acquire_with_reporter(reporter));
+            if let Some(rep) = reporter {
+                rep.mark_encoding_start();
+            }
+            run_command_watched_progress(
+                &mut cmd,
+                watchdog,
+                Some(out_mkv),
+                progress_cb,
+                false,
+                "Jetson GStreamer零拷贝硬编失败",
+            )?
         };
         finish_watched_encode(outcome, out_mkv, true, "Jetson GStreamer零拷贝硬编失败")
     }
@@ -686,6 +812,7 @@ impl<'a> Encoder<'a> {
         params: &EncodeParams,
         max_bytes: Option<u64>,
         hw_slots: Option<&HwSlotPool>,
+        reporter: Option<&EncodeReporter>,
     ) -> Result<EncodeOutcome> {
         let even_w = (info.width + (info.width % 2)).max(Self::JETSON_MIN_DIMENSION);
         let even_h = (info.height + (info.height % 2)).max(Self::JETSON_MIN_DIMENSION);
@@ -737,12 +864,18 @@ impl<'a> Encoder<'a> {
             .arg(format!("location={}", out_mkv.to_string_lossy()));
 
         let watchdog = make_watchdog(out_mkv, max_bytes);
+        let progress_cb = reporter.map(EncodeReporter::make_progress_cb);
         let outcome = {
-            let _permit = hw_slots.map(HwSlotPool::acquire);
-            run_pipeline_watched(
+            let _permit = hw_slots.map(|p| p.acquire_with_reporter(reporter));
+            if let Some(rep) = reporter {
+                rep.mark_encoding_start();
+            }
+            run_pipeline_watched_progress(
                 &mut producer,
                 &mut consumer,
                 watchdog,
+                Some(out_mkv),
+                progress_cb,
                 "Jetson软解管道+硬件编码失败",
             )?
         };
@@ -760,6 +893,7 @@ impl<'a> Encoder<'a> {
         params: &EncodeParams,
         max_bytes: Option<u64>,
         hw_slots: Option<&HwSlotPool>,
+        reporter: Option<&EncodeReporter>,
     ) -> Result<EncodeOutcome> {
         let path_safe_for_gst = input_path
             .to_str()
@@ -781,6 +915,7 @@ impl<'a> Encoder<'a> {
                     params,
                     max_bytes,
                     hw_slots,
+                    reporter,
                 ) {
                     Ok(outcome) => return Ok(outcome),
                     Err(e) => {
@@ -795,7 +930,7 @@ impl<'a> Encoder<'a> {
             }
 
             match self.jetson_run_zerocopy(
-                input_path, demux, parser, out_mkv, None, params, max_bytes, hw_slots,
+                input_path, demux, parser, out_mkv, None, params, max_bytes, hw_slots, reporter,
             ) {
                 Ok(outcome) => return Ok(outcome),
                 Err(e) => {
@@ -817,6 +952,7 @@ impl<'a> Encoder<'a> {
             params,
             max_bytes,
             hw_slots,
+            reporter,
         )
     }
 
@@ -830,6 +966,7 @@ impl<'a> Encoder<'a> {
         audio_plan: AudioPlan,
         max_bytes: Option<u64>,
         hw_slots: Option<&HwSlotPool>,
+        reporter: Option<&EncodeReporter>,
     ) -> Result<EncodeOutcome> {
         let tmp_mkv = NamedTempFile::with_suffix(".mkv").context("无法创建临时视频轨文件")?;
         let tmp_aud = if info.has_audio && !matches!(audio_plan, AudioPlan::None) {
@@ -847,11 +984,15 @@ impl<'a> Encoder<'a> {
             params,
             max_bytes,
             hw_slots,
+            reporter,
         )? {
             EncodeOutcome::AbortedSizeLimit { written_bytes } => {
                 Ok(EncodeOutcome::AbortedSizeLimit { written_bytes })
             }
             EncodeOutcome::Completed(_) => {
+                if let Some(rep) = reporter {
+                    rep.mark_remuxing();
+                }
                 let final_size = jetson_remux_to_mp4(
                     tmp_mkv.path(),
                     tmp_aud.as_ref().map(|f| f.path()),
@@ -1002,11 +1143,15 @@ fn run_ffmpeg_watched(
     output_path: &Path,
     max_bytes: Option<u64>,
     hw_slots: Option<&HwSlotPool>,
+    reporter: Option<&EncodeReporter>,
     context_msg: &str,
 ) -> Result<EncodeOutcome> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-hide_banner", "-v", "error"])
-        .args(pre_input_args)
+    cmd.args(["-y", "-hide_banner", "-v", "error"]);
+    if reporter.is_some() {
+        cmd.args(["-progress", "pipe:1", "-nostats"]);
+    }
+    cmd.args(pre_input_args)
         .arg("-i")
         .arg(input_path)
         .args(["-map", "0:v:0"]);
@@ -1027,9 +1172,21 @@ fn run_ffmpeg_watched(
     .arg(output_path);
 
     let watchdog = make_watchdog(output_path, max_bytes);
+    let progress_cb = reporter.map(EncodeReporter::make_progress_cb);
+    let parse_ffmpeg_progress = progress_cb.is_some();
     let outcome = {
-        let _permit = hw_slots.map(HwSlotPool::acquire);
-        run_command_watched(&mut cmd, watchdog, context_msg)?
+        let _permit = hw_slots.map(|p| p.acquire_with_reporter(reporter));
+        if let Some(rep) = reporter {
+            rep.mark_encoding_start();
+        }
+        run_command_watched_progress(
+            &mut cmd,
+            watchdog,
+            Some(output_path),
+            progress_cb,
+            parse_ffmpeg_progress,
+            context_msg,
+        )?
     };
     finish_watched_encode(outcome, output_path, false, context_msg)
 }

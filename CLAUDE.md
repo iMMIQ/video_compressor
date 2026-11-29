@@ -40,7 +40,8 @@ src/
 ├── image.rs      # Image-to-WebP conversion with EXIF preservation & O(1) animated GIF guard
 ├── webp_mux.rs   # libwebp canonical VP8X/EXIF muxing
 ├── state.rs      # Config-fingerprinted persistent skip-cache (--state-file)
-├── signal.rs     # SIGINT/SIGTERM shutdown, SizeWatchdog, shell-free OS pipeline runner
-├── logging.rs    # Thread-safe leveled logging
-└── utils.rs      # Shared media preflight, crash-safe atomic_replace_from_temp, NFS staging helpers
+├── signal.rs     # SIGINT/SIGTERM shutdown, SizeWatchdog, FFmpeg -progress parser, OS pipeline runner
+├── ui.rs         # Zero-dep ANSI styling, live multi-line TTY dashboard, cohesive banner & summary
+├── logging.rs    # LogLevel, ColorMode, JSON-safe & dashboard-coordinated debug logging
+└── utils.rs      # Shared media preflight, atomic_replace_from_temp, NFS staging, CJK-aware formatting
 ```

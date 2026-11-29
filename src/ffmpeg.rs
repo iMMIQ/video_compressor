@@ -1,5 +1,5 @@
 use crate::config::{EncoderType, HardwareCapabilities};
-use crate::logging::{log_debug, log_info};
+use crate::logging::log_debug;
 use crate::signal::run_command_cancellable;
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -607,36 +607,55 @@ pub fn detect_hardware_capabilities(target: Option<EncoderType>) -> Result<Hardw
     Ok(caps)
 }
 
+/// Summary of verified FFmpeg & selected hardware backend runtime info for startup display.
+#[derive(Debug, Clone)]
+pub struct FfmpegRuntimeInfo {
+    pub ffmpeg_version: String,
+    pub metric_label: &'static str,
+    pub encoder_detail: String,
+}
+
+fn parse_ffmpeg_version_short(first_line: &str) -> String {
+    let mut parts = first_line.split_whitespace();
+    if let (Some("ffmpeg"), Some("version"), Some(ver)) = (parts.next(), parts.next(), parts.next())
+    {
+        return ver.to_string();
+    }
+    first_line.trim().to_string()
+}
+
 /// Resolve the active `EncoderType` from requested CLI target and runtime capabilities.
+/// Returns `(chosen_encoder, auto_cpu_fallback)`.
 pub fn resolve_encoder_type(
     target: Option<EncoderType>,
     caps: &HardwareCapabilities,
-) -> EncoderType {
+) -> (EncoderType, bool) {
     if let Some(explicit) = target {
-        return explicit;
+        return (explicit, false);
     }
-    let chosen = if caps.jetson_gst_ok {
-        EncoderType::JetsonGst
+    if caps.jetson_gst_ok {
+        (EncoderType::JetsonGst, false)
     } else if caps.nvenc_ok {
-        EncoderType::Gpu
+        (EncoderType::Gpu, false)
     } else if caps.qsv_ok {
-        EncoderType::Qsv
+        (EncoderType::Qsv, false)
     } else if caps.videotoolbox_ok {
-        EncoderType::VideoToolbox
+        (EncoderType::VideoToolbox, false)
     } else if caps.amf_ok {
-        EncoderType::Amf
+        (EncoderType::Amf, false)
     } else if caps.vaapi_ok {
-        EncoderType::Vaapi
+        (EncoderType::Vaapi, false)
     } else {
-        log_info("注意: 未检测到可用硬件编码器，使用 CPU (libx265)");
-        return EncoderType::Cpu;
-    };
-    log_info(&format!("自动选择: {}", chosen.display_name()));
-    chosen
+        (EncoderType::Cpu, true)
+    }
 }
 
-/// Verify FFmpeg and the selected encoder backend are usable at runtime.
-pub fn check_ffmpeg(encoder_type: EncoderType, caps: &HardwareCapabilities) -> Result<()> {
+/// Verify FFmpeg and the selected encoder backend are usable at runtime,
+/// returning clean structured capability labels for the unified startup card.
+pub fn check_ffmpeg(
+    encoder_type: EncoderType,
+    caps: &HardwareCapabilities,
+) -> Result<FfmpegRuntimeInfo> {
     let output = Command::new("ffmpeg")
         .arg("-version")
         .output()
@@ -646,39 +665,47 @@ pub fn check_ffmpeg(encoder_type: EncoderType, caps: &HardwareCapabilities) -> R
         anyhow::bail!("FFmpeg执行失败");
     }
 
-    if let Some(line) = String::from_utf8_lossy(&output.stdout).lines().next() {
-        log_info(&format!("检测到: {}", line));
-    }
+    let ffmpeg_version = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(parse_ffmpeg_version_short)
+        .unwrap_or_else(|| "unknown".to_string());
 
-    let metric_str = match QualityMetric::from_capabilities(caps) {
-        Some(QualityMetric::Xpsnr) => "XPSNR (感知加权)",
-        Some(QualityMetric::Ssim) => "SSIM (结构相似)",
-        None => "仅码率估算",
+    let metric_label = match QualityMetric::from_capabilities(caps) {
+        Some(QualityMetric::Xpsnr) => "XPSNR",
+        Some(QualityMetric::Ssim) => "SSIM",
+        None => "码率估算",
     };
-    log_info(&format!("感知质量评估引擎: {}", metric_str));
 
-    match encoder_type {
+    let encoder_detail = match encoder_type {
         EncoderType::Cpu => {
             if !caps.has_libx265 {
                 anyhow::bail!("FFmpeg未编译libx265支持，无法进行CPU H.265编码");
             }
-            log_info(&format!(
-                "✓ CPU libx265 可用 (10-bit: {})",
-                if caps.x265_10bit { "开启" } else { "关闭" }
-            ));
+            if caps.x265_10bit {
+                "(10-bit)".to_string()
+            } else {
+                "(8-bit)".to_string()
+            }
         }
         EncoderType::Gpu => {
             if !caps.nvenc_ok {
                 anyhow::bail!("NVENC硬件初始化失败（请确认NVIDIA驱动与GPU可用）");
             }
-            log_info(&format!(
-                "✓ NVENC 可用 (GPU数: {} | 10-bit: {} | B帧: {} | Multipass: {} | UHQ: {})",
-                caps.nvenc_gpu_count,
-                caps.nvenc_10bit,
-                caps.nvenc_bframes,
-                caps.nvenc_multipass,
-                caps.nvenc_uhq
-            ));
+            let mut feats = vec![format!("{}×GPU", caps.nvenc_gpu_count)];
+            if caps.nvenc_10bit {
+                feats.push("10-bit".to_string());
+            }
+            if caps.nvenc_bframes {
+                feats.push("B帧".to_string());
+            }
+            if caps.nvenc_multipass {
+                feats.push("Multipass".to_string());
+            }
+            if caps.nvenc_uhq {
+                feats.push("UHQ".to_string());
+            }
+            format!("({})", feats.join(", "))
         }
         EncoderType::JetsonGst => {
             if !caps.jetson_gst_ok {
@@ -686,29 +713,40 @@ pub fn check_ffmpeg(encoder_type: EncoderType, caps: &HardwareCapabilities) -> R
                     "未检测到可用的 JetPack 官方 GStreamer nvv4l2h265enc（请确认已安装 nvidia-l4t-gstreamer）"
                 );
             }
-            log_info(&format!(
-                "✓ Jetson 官方 nvv4l2h265enc 可用 (10-bit Main10: {} | NVMM零拷贝硬解: {})",
-                caps.jetson_gst_10bit, caps.jetson_gst_decoder
-            ));
+            let mut feats = Vec::new();
+            feats.push(if caps.jetson_gst_10bit {
+                "10-bit Main10"
+            } else {
+                "8-bit"
+            });
+            if caps.jetson_gst_decoder {
+                feats.push("NVMM零拷贝");
+            }
+            if caps.jetson_gst_audio_mux {
+                feats.push("单遍音频分流");
+            }
+            format!("({})", feats.join(", "))
         }
-        EncoderType::Qsv if caps.qsv_ok => log_info("✓ Intel QSV (hevc_qsv) 可用"),
+        EncoderType::Qsv if caps.qsv_ok => "(10-bit)".to_string(),
         EncoderType::Qsv => anyhow::bail!("Intel QSV (hevc_qsv) 初始化失败"),
-        EncoderType::Vaapi if caps.vaapi_ok => log_info(&format!(
-            "✓ VA-API (hevc_vaapi) 可用 (设备: {})",
+        EncoderType::Vaapi if caps.vaapi_ok => format!(
+            "({})",
             caps.vaapi_device.as_deref().unwrap_or("default")
-        )),
+        ),
         EncoderType::Vaapi => anyhow::bail!("Linux VA-API (hevc_vaapi) 初始化失败"),
-        EncoderType::Amf if caps.amf_ok => log_info("✓ AMD AMF (hevc_amf) 可用"),
+        EncoderType::Amf if caps.amf_ok => "(8-bit)".to_string(),
         EncoderType::Amf => anyhow::bail!("AMD AMF (hevc_amf) 初始化失败"),
-        EncoderType::VideoToolbox if caps.videotoolbox_ok => {
-            log_info("✓ Apple VideoToolbox (hevc_videotoolbox) 可用");
-        }
+        EncoderType::VideoToolbox if caps.videotoolbox_ok => "(10-bit Main10)".to_string(),
         EncoderType::VideoToolbox => {
             anyhow::bail!("Apple VideoToolbox (hevc_videotoolbox) 初始化失败")
         }
-    }
+    };
 
-    Ok(())
+    Ok(FfmpegRuntimeInfo {
+        ffmpeg_version,
+        metric_label,
+        encoder_detail,
+    })
 }
 
 /// Parse an FFmpeg rational frame rate string (e.g. `"30000/1001"` or `"25/1"`).

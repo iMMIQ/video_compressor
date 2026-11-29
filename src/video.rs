@@ -1,20 +1,24 @@
 use crate::config::{EncodeParams, EncoderConfig, EncoderType, QualityProfile, VideoConfig};
 use crate::encoder::{
-    EncodeOutcome, Encoder, HwSlotPool, ReferenceSample, extract_reference_sample,
+    EncodeOutcome, EncodeReporter, Encoder, HwSlotPool, ReferenceSample, extract_reference_sample,
 };
 use crate::ffmpeg::{
     AudioPlan, QualityMetric, VideoInfo, get_video_info, measure_metric_fast,
     probe_output_integrity,
 };
-use crate::logging::{log_debug, log_info};
+use crate::logging::log_debug;
 use crate::model::{FileStats, ProcessResult, savings_percent};
 use crate::state::StateCache;
+use crate::ui::{Ui, VideoStage};
 use crate::utils::{
     atomic_replace_from_temp, available_space_bytes, copy_file_to_temp, create_temp_in_same_dir,
     format_size, get_output_path, is_network_filesystem, preflight_media_file,
 };
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 use tempfile::NamedTempFile;
 
 /// Container/mux overhead factor (MP4 moov/stbl/audio interleaving ~2%).
@@ -154,10 +158,26 @@ struct SearchCtx<'a> {
     metric: Option<QualityMetric>,
     target_xpsnr: f64,
     hw_slots: Option<&'a HwSlotPool>,
+    tag: &'a str,
+    ui: Option<(&'a Ui, usize)>,
+    step_counter: Cell<u8>,
 }
 
 impl SearchCtx<'_> {
     fn probe(&self, q: u8) -> Result<ProbePoint> {
+        let step = self.step_counter.get().saturating_add(1);
+        self.step_counter.set(step);
+        if let Some((ui, worker_id)) = self.ui {
+            ui.update_video_stage(
+                worker_id,
+                VideoStage::Searching {
+                    step,
+                    total: 3,
+                    q,
+                },
+            );
+        }
+
         let tmp = NamedTempFile::with_suffix(self.encoder.sample_extension())
             .context("无法创建样本编码临时文件")?;
 
@@ -179,7 +199,8 @@ impl SearchCtx<'_> {
         };
 
         log_debug(&format!(
-            "    [感知探测] Q={} -> score={:.3}, est_vbr={:.2} Mbps",
+            "[{}] 感知探测 Q={} -> score={:.3}, est_vbr={:.2} Mbps",
+            self.tag,
             q,
             score,
             video_bps / 1_000_000.0
@@ -240,8 +261,8 @@ impl SearchCtx<'_> {
                 let knee = metric.knee_threshold();
                 if gain < knee {
                     log_debug(&format!(
-                        "    [噪点拐点] Q={}->{} 增益仅 {:.2} < {:.2}，锁定拐点 Q={}",
-                        p0.q, p_low.q, gain, knee, p0.q
+                        "[{}] 噪点拐点 Q={}->{} 增益仅 {:.2} < {:.2}，锁定拐点 Q={}",
+                        self.tag, p0.q, p_low.q, gain, knee, p0.q
                     ));
                     p0
                 } else if p_low.score >= target {
@@ -271,37 +292,49 @@ impl SearchCtx<'_> {
 fn select_active_encoder<'a>(
     encoder_cfg: &'a EncoderConfig,
     info: &VideoInfo,
-) -> std::result::Result<Encoder<'a>, String> {
+    input_path: &Path,
+    ui: Option<&Ui>,
+) -> std::result::Result<(Encoder<'a>, bool), String> {
     let caps = &encoder_cfg.capabilities;
     let primary = Encoder::new(encoder_cfg.encoder_type, caps);
 
     if !primary.supports_video(info) {
-        log_info(&format!(
-            "  注意: 分辨率 {}x{} 低于硬件最小要求({}x{})，回退到CPU编码",
+        let msg = format!(
+            "分辨率 {}x{} 低于硬件最小要求({}x{})，回退到 CPU 编码",
             info.width,
             info.height,
             Encoder::JETSON_MIN_DIMENSION,
             Encoder::JETSON_MIN_DIMENSION
-        ));
-        return Ok(Encoder::new(EncoderType::Cpu, caps));
+        );
+        if let Some(ui) = ui {
+            ui.report_warning(Some(input_path), &msg);
+        }
+        return Ok((Encoder::new(EncoderType::Cpu, caps), true));
     }
 
     if (info.is_hdr() || info.is_high_bit_depth()) && !primary.supports_10bit() {
         if caps.has_libx265 && caps.x265_10bit {
-            log_info(
-                "  注意: 源视频为10-bit/HDR而当前硬件仅支持8-bit，回退到10-bit CPU避免色深降级或HDR发灰",
-            );
-            return Ok(Encoder::new(EncoderType::Cpu, caps));
+            if let Some(ui) = ui {
+                ui.report_warning(
+                    Some(input_path),
+                    "源视频为10-bit/HDR而当前硬件仅支持8-bit，回退到10-bit CPU保护色彩",
+                );
+            }
+            return Ok((Encoder::new(EncoderType::Cpu, caps), true));
         }
         return Err("源视频为10-bit/HDR且无10-bit编码器，跳过避免色彩毁损".to_string());
     }
 
-    Ok(primary)
+    Ok((primary, false))
 }
 
 /// Choose between local `/tmp` staging (for network mounts with ample free space)
 /// and direct same-directory temp creation.
-fn create_encode_temp(output_path: &Path, predicted_bytes: u64) -> Result<(NamedTempFile, bool)> {
+fn create_encode_temp(
+    output_path: &Path,
+    predicted_bytes: u64,
+    tag: &str,
+) -> Result<(NamedTempFile, bool)> {
     let needed_local = predicted_bytes
         .saturating_mul(2)
         .saturating_add(1024 * 1024 * 1024);
@@ -309,9 +342,10 @@ fn create_encode_temp(output_path: &Path, predicted_bytes: u64) -> Result<(Named
         && available_space_bytes(&std::env::temp_dir()).is_some_and(|avail| avail >= needed_local);
 
     if use_local_staging {
-        log_debug(
-            "  [NFS优化] 输出目录为网络存储且本地临时盘空间充足，+faststart 与校验将在本地暂存后单次顺序回写",
-        );
+        log_debug(&format!(
+            "[{}] NFS优化: 本地临时盘空间充足，+faststart 与校验将在本地暂存后单次顺序回写",
+            tag
+        ));
         Ok((
             NamedTempFile::with_suffix(".mp4").context("无法在本地临时目录创建暂存MP4")?,
             true,
@@ -322,29 +356,40 @@ fn create_encode_temp(output_path: &Path, predicted_bytes: u64) -> Result<(Named
 }
 
 /// Process a single video through the 4-layer zero-bloat perceptual compression pipeline.
+#[allow(clippy::too_many_arguments)]
 pub fn process_video(
     input_path: &Path,
     cfg: &VideoConfig,
     gpu_index: Option<usize>,
     hw_slots: Option<&HwSlotPool>,
     state_cache: Option<&StateCache>,
+    ui: Option<&Arc<Ui>>,
+    worker_id: usize,
 ) -> Result<ProcessResult> {
+    let started_at = Instant::now();
     let output_path = get_output_path(input_path);
     let preflight = match preflight_media_file(input_path, &output_path, state_cache, cfg.force)? {
         Ok(info) => info,
         Err(skipped) => return Ok(skipped),
     };
     let input_size = preflight.input_size;
+    let tag = ui
+        .map(|u| u.rel_path(input_path))
+        .unwrap_or_else(|| input_path.display().to_string());
 
-    log_info(&format!("处理视频: {}", input_path.display()));
+    if let Some(u) = ui {
+        u.set_video_worker(worker_id, input_path, VideoStage::Probing);
+    }
 
     // === Layer 1: Single-call ffprobe + zero-encode pre-filtering ===
     let video_info = get_video_info(input_path)?;
     let duration = video_info.duration;
+    let src_codec = video_info.codec_name.as_deref().unwrap_or("unknown");
 
-    log_info(&format!(
-        "  源编码: {} | {}x{}@{:.1}fps | 时长: {:.1}s | 体积: {}{}",
-        video_info.codec_name.as_deref().unwrap_or("unknown"),
+    log_debug(&format!(
+        "[{}] 源编码: {} | {}x{}@{:.1}fps | 时长: {:.1}s | 体积: {}{}",
+        tag,
+        src_codec,
         video_info.width,
         video_info.height,
         video_info.fps,
@@ -361,14 +406,19 @@ pub fn process_video(
             return preflight.record_skip(input_path, state_cache, reason, false);
         }
     } else if let Some(reason) = video_info.is_modern_codec() {
-        log_info(&format!(
-            "  (--force 已启用: {}，仍强制进行感知重编码评估)",
-            reason
+        log_debug(&format!(
+            "[{}] --force 已启用: {}，仍强制进行感知重编码评估",
+            tag, reason
         ));
     }
 
-    let active_encoder = match select_active_encoder(&cfg.encoder, &video_info) {
-        Ok(enc) => enc,
+    let (active_encoder, used_cpu_fallback) = match select_active_encoder(
+        &cfg.encoder,
+        &video_info,
+        input_path,
+        ui.map(Arc::as_ref),
+    ) {
+        Ok(res) => res,
         Err(reason) => return preflight.record_skip(input_path, state_cache, reason, false),
     };
 
@@ -376,13 +426,17 @@ pub fn process_video(
     let audio_plan = AudioPlan::decide(&video_info, cfg.audio_bitrate);
     let audio_bps = audio_plan.estimated_bps(&video_info);
     log_debug(&format!(
-        "  音频策略: {:?} (估算 {} kbps) | 10-bit: {}",
+        "[{}] 音频策略: {:?} (估算 {} kbps) | 10-bit: {}",
+        tag,
         audio_plan,
         audio_bps / 1000,
         ten_bit
     ));
 
     // === Layer 2: Hardware-accelerated perceptual quality search + budget pruning ===
+    if let Some(u) = ui {
+        u.update_video_stage(worker_id, VideoStage::Sampling);
+    }
     let sample = extract_reference_sample(
         input_path,
         &video_info,
@@ -398,6 +452,9 @@ pub fn process_video(
         metric: QualityMetric::from_capabilities(&cfg.encoder.capabilities),
         target_xpsnr: cfg.encoder.target_xpsnr,
         hw_slots,
+        tag: &tag,
+        ui: ui.map(|u| (u.as_ref(), worker_id)),
+        step_counter: Cell::new(0),
     };
     let search = search_ctx.search(active_encoder.quality_profile(cfg.max_crf))?;
     drop(sample); // Release sample temp file immediately before full encode.
@@ -411,8 +468,9 @@ pub fn process_video(
     ) {
         Ok(pct) => pct,
         Err(reason) => {
-            log_info(&format!(
-                "  感知搜索: Q={} ({}, 预估视频 {:.2}Mbps) -> {}",
+            log_debug(&format!(
+                "[{}] 感知搜索: Q={} ({}, 预估视频 {:.2}Mbps) -> {}",
+                tag,
                 search.chosen_q,
                 search.score_label,
                 search.est_video_bps / 1_000_000.0,
@@ -422,8 +480,9 @@ pub fn process_video(
         }
     };
 
-    log_info(&format!(
-        "  感知最优: Q={} ({}) | 预估视频 {:.2}Mbps | 预估节省 {:.1}%",
+    log_debug(&format!(
+        "[{}] 感知最优: Q={} ({}) | 预估视频 {:.2}Mbps | 预估节省 {:.1}%",
+        tag,
         search.chosen_q,
         search.score_label,
         search.est_video_bps / 1_000_000.0,
@@ -452,7 +511,7 @@ pub fn process_video(
 
     // === Layer 3: Full hardware encode + real-time size watchdog ===
     let (encode_temp, use_local_staging) =
-        create_encode_temp(&output_path, predicted_output_bytes)?;
+        create_encode_temp(&output_path, predicted_output_bytes, &tag)?;
     let watchdog_limit = compute_watchdog_limit(
         input_size,
         duration,
@@ -461,10 +520,19 @@ pub fn process_video(
     );
 
     log_debug(&format!(
-        "  开始完整编码: {:?} | 实时熔断阈值: {:?}",
+        "[{}] 开始完整编码: {:?} | 实时熔断阈值: {:?}",
+        tag,
         full_params,
         watchdog_limit.map(format_size)
     ));
+
+    let encode_reporter = ui.map(|u| EncodeReporter {
+        ui: Arc::clone(u),
+        worker_id,
+        input_path: input_path.to_path_buf(),
+        duration_secs: duration,
+        predicted_bytes: (predicted_output_bytes > 0).then_some(predicted_output_bytes),
+    });
 
     let output_size = match active_encoder.full_encode(
         input_path,
@@ -474,6 +542,7 @@ pub fn process_video(
         audio_plan,
         watchdog_limit,
         hw_slots,
+        encode_reporter.as_ref(),
     )? {
         EncodeOutcome::AbortedSizeLimit { written_bytes } => {
             drop(encode_temp);
@@ -492,7 +561,7 @@ pub fn process_video(
     };
 
     // === Layer 4: Final hard zero-bloat + min-saving + duration integrity gate ===
-    let actual_saving_pct =
+    let _actual_saving_pct =
         match check_final_size_gate(input_size, output_size, cfg.min_compression_ratio) {
             Ok(pct) => pct,
             Err(reason) => {
@@ -501,6 +570,9 @@ pub fn process_video(
             }
         };
 
+    if let Some(u) = ui {
+        u.update_video_stage(worker_id, VideoStage::Verifying);
+    }
     match probe_output_integrity(encode_temp.path()) {
         Some(out_dur) if is_duration_consistent(duration, out_dur) => {}
         Some(out_dur) => {
@@ -518,6 +590,9 @@ pub fn process_video(
     }
 
     let final_same_dir_temp = if use_local_staging {
+        if let Some(u) = ui {
+            u.update_video_stage(worker_id, VideoStage::StagingCopy);
+        }
         let mut dst_temp = create_temp_in_same_dir(&output_path, ".mp4")?;
         copy_file_to_temp(encode_temp.path(), &mut dst_temp)?;
         drop(encode_temp);
@@ -533,17 +608,17 @@ pub fn process_video(
         &preflight.metadata,
     )?;
 
-    log_info(&format!(
-        "  实际压缩: {} -> {} ({:.1}% 节省)",
-        format_size(input_size),
-        format_size(output_size),
-        actual_saving_pct
-    ));
+    let mut detail = format!("{}→hevc Q{} {}", src_codec, search.chosen_q, search.score_label);
+    if video_info.is_hdr() {
+        detail.push_str(" [HDR]");
+    }
+    if used_cpu_fallback {
+        detail.push_str(" [CPU回退]");
+    }
 
-    Ok(ProcessResult::Converted(FileStats {
-        input_size,
-        output_size,
-    }))
+    Ok(ProcessResult::Converted(
+        FileStats::new(input_size, output_size, started_at.elapsed()).with_detail(detail),
+    ))
 }
 
 #[cfg(test)]

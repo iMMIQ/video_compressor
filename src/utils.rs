@@ -13,8 +13,11 @@ pub fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;
     const GB: u64 = MB * 1024;
+    const TB: u64 = GB * 1024;
 
-    if bytes >= GB {
+    if bytes >= TB {
+        format!("{:.2} TB", bytes as f64 / TB as f64)
+    } else if bytes >= GB {
         format!("{:.2} GB", bytes as f64 / GB as f64)
     } else if bytes >= MB {
         format!("{:.2} MB", bytes as f64 / MB as f64)
@@ -23,6 +26,219 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{} B", bytes)
     }
+}
+
+/// Format seconds into a compact human-readable duration (e.g. `12.4s`, `4m08s`, `1h05m12s`).
+pub fn format_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0.0s".to_string();
+    }
+    if secs < 60.0 {
+        return format!("{:.1}s", secs);
+    }
+    let total = secs.round() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let rem = total % 60;
+    if hours > 0 {
+        format!("{}h{:02}m{:02}s", hours, mins, rem)
+    } else {
+        format!("{}m{:02}s", mins, rem)
+    }
+}
+
+/// Render `path` relative to `root` when possible, avoiding long repetitive prefixes.
+pub fn display_rel_path(path: &Path, root: &Path) -> String {
+    if path == root {
+        return path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+    }
+    if let Ok(rel) = path.strip_prefix(root)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.display().to_string();
+    }
+    path.display().to_string()
+}
+
+/// Approximate terminal display width (columns) of a Unicode scalar value.
+/// Handles common CJK / fullwidth characters so live TTY lines never accidentally wrap.
+#[inline]
+pub fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if ch.is_control() || (0x0300..=0x036F).contains(&cp) {
+        return 0;
+    }
+    if cp < 0x1100 {
+        return 1;
+    }
+    let is_wide = matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    );
+    if is_wide { 2 } else { 1 }
+}
+
+/// Display column width of a string (ignoring ANSI SGR escape sequences).
+pub fn str_display_width(s: &str) -> usize {
+    let mut width = 0usize;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.as_str().starts_with('[') {
+            let _ = chars.next(); // consume '[' before scanning CSI final byte
+            for esc in chars.by_ref() {
+                if ('@'..='~').contains(&esc) {
+                    break;
+                }
+            }
+            continue;
+        }
+        width += char_display_width(ch);
+    }
+    width
+}
+
+/// Truncate plain text on the right with `…` to fit within `max_cols` terminal columns.
+pub fn truncate_tail_cols(s: &str, max_cols: usize) -> String {
+    if str_display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Truncate a path/string in the middle with `…` so both directory prefix and filename stay visible.
+pub fn truncate_middle_cols(s: &str, max_cols: usize) -> String {
+    if str_display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols <= 3 {
+        return truncate_tail_cols(s, max_cols);
+    }
+    let budget = max_cols - 1;
+    let left_budget = budget / 3;
+    let right_budget = budget - left_budget;
+
+    let mut left = String::new();
+    let mut left_used = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if left_used + w > left_budget {
+            break;
+        }
+        left.push(ch);
+        left_used += w;
+    }
+
+    let mut right_rev = Vec::new();
+    let mut right_used = 0usize;
+    for ch in s.chars().rev() {
+        let w = char_display_width(ch);
+        if right_used + w > right_budget {
+            break;
+        }
+        right_rev.push(ch);
+        right_used += w;
+    }
+    right_rev.reverse();
+    let right: String = right_rev.into_iter().collect();
+
+    format!("{}…{}", left, right)
+}
+
+/// Truncate a string that may contain ANSI SGR escape codes to at most `max_cols` visible columns,
+/// appending a reset sequence if truncated inside an active ANSI style.
+pub fn truncate_ansi_cols(s: &str, max_cols: usize) -> String {
+    if str_display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::with_capacity(s.len());
+    let mut used = 0usize;
+    let mut saw_ansi = false;
+    let mut chars = s.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.as_str().starts_with('[') {
+            saw_ansi = true;
+            out.push(ch);
+            if let Some(bracket) = chars.next() {
+                out.push(bracket);
+            }
+            for esc in chars.by_ref() {
+                out.push(esc);
+                if ('@'..='~').contains(&esc) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let w = char_display_width(ch);
+        if used + w > budget {
+            if max_cols >= 1 {
+                out.push('…');
+            }
+            if saw_ansi {
+                out.push_str("\x1b[0m");
+            }
+            return out;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+/// Detect current terminal column width (defaults to 100 when unavailable).
+pub fn terminal_width() -> usize {
+    #[cfg(unix)]
+    {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
+            && ws.ws_col > 0
+        {
+            return (ws.ws_col as usize).clamp(40, 300);
+        }
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|c| c.clamp(40, 300))
+        .unwrap_or(100)
 }
 
 /// Generate video output path: same directory as input, with `.mp4` extension.
@@ -255,6 +471,41 @@ mod tests {
         assert_eq!(format_size(2048), "2.00 KB");
         assert_eq!(format_size(3 * 1024 * 1024), "3.00 MB");
         assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2.00 GB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024 * 1024), "3.00 TB");
+    }
+
+    #[test]
+    fn format_duration_ranges() {
+        assert_eq!(format_duration(0.0), "0.0s");
+        assert_eq!(format_duration(12.34), "12.3s");
+        assert_eq!(format_duration(65.0), "1m05s");
+        assert_eq!(format_duration(3725.0), "1h02m05s");
+    }
+
+    #[test]
+    fn display_rel_path_strips_root_prefix() {
+        let root = Path::new("/mnt/nas/media");
+        assert_eq!(
+            display_rel_path(Path::new("/mnt/nas/media/2025/a.mp4"), root),
+            "2025/a.mp4"
+        );
+        assert_eq!(
+            display_rel_path(Path::new("/mnt/nas/media/a.mp4"), Path::new("/mnt/nas/media/a.mp4")),
+            "a.mp4"
+        );
+    }
+
+    #[test]
+    fn cjk_and_ansi_width_truncation_never_exceeds_limit() {
+        let s = "2025/旅行视频/非常长的文件名称_4K_HDR.mov";
+        let mid = truncate_middle_cols(s, 24);
+        assert!(str_display_width(&mid) <= 24);
+        assert!(mid.contains('…'));
+
+        let styled = "\x1b[32m✓ 视频压缩完成 非常长的一行内容测试\x1b[0m";
+        let cut = truncate_ansi_cols(styled, 16);
+        assert!(str_display_width(&cut) <= 16);
+        assert!(cut.ends_with("\x1b[0m"));
     }
 
     #[test]

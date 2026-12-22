@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
-use std::io::{BufRead, BufReader, Read};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -165,6 +167,193 @@ fn kill_and_reap_all(children: &mut [&mut Child]) {
     }
 }
 
+// ============================================================================
+// Incremental Matroska (EBML) timestamp tracker for live GStreamer progress
+// ============================================================================
+
+/// Read an EBML variable-length integer (VINT).
+/// Returns `(value, byte_len, is_unknown_size)`.
+fn read_ebml_vint(buf: &[u8], keep_marker: bool) -> Option<(u64, usize, bool)> {
+    let first = *buf.first()?;
+    if first == 0 {
+        return None;
+    }
+    let len = (first.leading_zeros() as usize) + 1;
+    if len > 8 || buf.len() < len {
+        return None;
+    }
+    let mask = 0x80u8 >> (len - 1);
+    let mut val = if keep_marker {
+        first as u64
+    } else {
+        (first & (mask - 1)) as u64
+    };
+    for &b in &buf[1..len] {
+        val = (val << 8) | (b as u64);
+    }
+    let unknown = !keep_marker && val == ((1u64 << (7 * len)) - 1);
+    Some((val, len, unknown))
+}
+
+fn read_be_uint(buf: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &b in buf {
+        v = (v << 8) | (b as u64);
+    }
+    v
+}
+
+/// Incremental sequential EBML parser that follows a growing `.mkv` file from byte 0
+/// with O(new frames) cost per poll (seeking past compressed frame payloads) to extract
+/// live media timestamp and smoothed encoding speed for GStreamer `matroskamux`.
+struct MkvProgressTracker {
+    pos: u64,
+    timestamp_scale_ns: u64,
+    current_cluster_ts: i64,
+    latest_time_secs: Option<f64>,
+    latest_speed: Option<f64>,
+    started_at: Instant,
+    window: VecDeque<(Instant, f64)>,
+}
+
+impl MkvProgressTracker {
+    const MAX_ELEMENTS_PER_POLL: usize = 8192;
+    const SPEED_WINDOW_SECS: f64 = 10.0;
+
+    fn new() -> Self {
+        Self {
+            pos: 0,
+            timestamp_scale_ns: 1_000_000,
+            current_cluster_ts: 0,
+            latest_time_secs: None,
+            latest_speed: None,
+            started_at: Instant::now(),
+            window: VecDeque::with_capacity(16),
+        }
+    }
+
+    fn poll(&mut self, path: &Path, file_len: u64) {
+        if file_len <= self.pos {
+            return;
+        }
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+
+        let mut hdr = [0u8; 24];
+        let mut small = [0u8; 12];
+        let mut steps = 0usize;
+
+        while self.pos < file_len && steps < Self::MAX_ELEMENTS_PER_POLL {
+            steps += 1;
+            if file.seek(SeekFrom::Start(self.pos)).is_err() {
+                break;
+            }
+            let avail = (file_len - self.pos).min(hdr.len() as u64) as usize;
+            if avail < 2 || file.read_exact(&mut hdr[..avail]).is_err() {
+                break;
+            }
+            let Some((eid, id_len, _)) = read_ebml_vint(&hdr[..avail], true) else {
+                break;
+            };
+            let Some((sz, sz_len, unknown)) = read_ebml_vint(&hdr[id_len..avail], false) else {
+                break;
+            };
+            let Some(data_pos) = self.pos.checked_add((id_len + sz_len) as u64) else {
+                break;
+            };
+
+            // Descend into container elements: Segment, Info, Cluster, BlockGroup.
+            if matches!(eid, 0x1853_8067 | 0x1549_A966 | 0x1F43_B675 | 0xA0) {
+                self.pos = data_pos;
+                continue;
+            }
+
+            if unknown {
+                break;
+            }
+            let Some(next_pos) = data_pos.checked_add(sz) else {
+                break;
+            };
+            // Wait if the current element is still partially written at EOF.
+            if next_pos > file_len {
+                break;
+            }
+
+            match eid {
+                // TimestampScale (Segment -> Info)
+                0x2A_D7B1 if (1..=8).contains(&sz) => {
+                    let n = sz as usize;
+                    if file.seek(SeekFrom::Start(data_pos)).is_ok()
+                        && file.read_exact(&mut small[..n]).is_ok()
+                    {
+                        let scale = read_be_uint(&small[..n]);
+                        if scale > 0 {
+                            self.timestamp_scale_ns = scale;
+                        }
+                    }
+                }
+                // Cluster Timestamp
+                0xE7 if (1..=8).contains(&sz) => {
+                    let n = sz as usize;
+                    if file.seek(SeekFrom::Start(data_pos)).is_ok()
+                        && file.read_exact(&mut small[..n]).is_ok()
+                    {
+                        self.current_cluster_ts = read_be_uint(&small[..n]) as i64;
+                    }
+                }
+                // SimpleBlock (0xA3) or Block (0xA1): Track VINT + signed 16-bit relative timestamp
+                0xA3 | 0xA1 if sz >= 4 => {
+                    let n = (sz as usize).min(small.len());
+                    if file.seek(SeekFrom::Start(data_pos)).is_ok()
+                        && file.read_exact(&mut small[..n]).is_ok()
+                        && let Some((_, track_len, _)) = read_ebml_vint(&small[..n], false)
+                        && track_len + 2 <= n
+                    {
+                        let rel = i16::from_be_bytes([small[track_len], small[track_len + 1]]) as i64;
+                        let ticks = self.current_cluster_ts.saturating_add(rel);
+                        if ticks >= 0 {
+                            let secs = (ticks as f64) * (self.timestamp_scale_ns as f64) / 1e9;
+                            if secs.is_finite()
+                                && self.latest_time_secs.is_none_or(|prev| secs >= prev)
+                            {
+                                self.latest_time_secs = Some(secs);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            self.pos = next_pos;
+        }
+
+        if let Some(secs) = self.latest_time_secs {
+            let now = Instant::now();
+            self.window.push_back((now, secs));
+            while self.window.len() > 2
+                && let Some(&(oldest_t, _)) = self.window.front()
+                && now.duration_since(oldest_t).as_secs_f64() > Self::SPEED_WINDOW_SECS
+            {
+                self.window.pop_front();
+            }
+
+            if let Some(&(oldest_t, oldest_secs)) = self.window.front() {
+                let dt = now.duration_since(oldest_t).as_secs_f64();
+                let ds = secs - oldest_secs;
+                if dt >= 1.5 && ds > 0.0 {
+                    self.latest_speed = Some(ds / dt);
+                } else {
+                    let total_dt = now.duration_since(self.started_at).as_secs_f64();
+                    if total_dt >= 1.5 && secs > 0.0 {
+                        self.latest_speed = Some(secs / total_dt);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Shared polling loop for 1-stage commands and 2-stage pipelines with SIGINT
 /// cancellation, optional real-time output size watchdog, and optional file-size progress polling.
 fn wait_children_watched(
@@ -176,6 +365,14 @@ fn wait_children_watched(
 ) -> Result<WaitOutcome> {
     let mut statuses: Vec<Option<ExitStatus>> = vec![None; children.len()];
     let mut tick: u32 = 0;
+    let track_mkv_ts = size_progress_cb.is_some()
+        && watchdog
+            .map(|w| w.watch_path)
+            .or(size_watch_path)
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    let mut mkv_tracker = track_mkv_ts.then(MkvProgressTracker::new);
 
     loop {
         for (i, child) in children.iter_mut().enumerate() {
@@ -217,10 +414,15 @@ fn wait_children_watched(
                     kill_and_reap_all(children);
                     return Ok(WaitOutcome::SizeLimitExceeded(written_bytes));
                 }
+                if let Some(tracker) = mkv_tracker.as_mut()
+                    && tick.is_multiple_of(20)
+                {
+                    tracker.poll(p, written_bytes);
+                }
                 if let Some(cb) = size_progress_cb {
                     cb(LiveEncodeStats {
-                        out_time_secs: None,
-                        speed: None,
+                        out_time_secs: mkv_tracker.as_ref().and_then(|t| t.latest_time_secs),
+                        speed: mkv_tracker.as_ref().and_then(|t| t.latest_speed),
                         written_bytes,
                     });
                 }
@@ -402,5 +604,67 @@ progress=continue
         assert_eq!(stats.written_bytes, 52_428_800);
         assert!((stats.out_time_secs.unwrap() - 16.0).abs() < 1e-6);
         assert!((stats.speed.unwrap() - 4.82).abs() < 1e-6);
+    }
+
+    fn ebml_vint_size(val: usize) -> Vec<u8> {
+        if val < 0x7F {
+            vec![0x80 | (val as u8)]
+        } else {
+            vec![0x40 | ((val >> 8) as u8), (val & 0xFF) as u8]
+        }
+    }
+
+    fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(id.len() + 2 + payload.len());
+        out.extend_from_slice(id);
+        out.extend_from_slice(&ebml_vint_size(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn mkv_progress_tracker_parses_incremental_clusters_and_partial_writes() {
+        use std::io::Write;
+
+        let mut tmp = tempfile::NamedTempFile::with_suffix(".mkv").unwrap();
+        let mut tracker = MkvProgressTracker::new();
+
+        // Build minimal Matroska header: EBML + unknown-size Segment + Info (TimestampScale=1ms)
+        let mut header = Vec::new();
+        header.extend_from_slice(&ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &[0x42, 0x86, 0x81, 0x01]));
+        header.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let ts_scale = ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes());
+        header.extend_from_slice(&ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &ts_scale));
+
+        // Cluster 1 at 10.000s (10000 ms) with SimpleBlock rel_ts=+250ms (10.250s)
+        let mut block1 = vec![0x81, 0x00, 0xFA, 0x80]; // track=1, rel=250, flags=keyframe
+        block1.extend_from_slice(&[0xAA; 16]);
+        let sb1 = ebml_elem(&[0xA3], &block1);
+
+        let mut c1 = Vec::new();
+        c1.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        c1.extend_from_slice(&ebml_elem(&[0xE7], &10_000u16.to_be_bytes()));
+        // Write only first half of SimpleBlock 1 to test partial-write resilience
+        tmp.write_all(&header).unwrap();
+        tmp.write_all(&c1).unwrap();
+        tmp.write_all(&sb1[..10]).unwrap();
+        tmp.flush().unwrap();
+
+        let len1 = std::fs::metadata(tmp.path()).unwrap().len();
+        tracker.poll(tmp.path(), len1);
+        assert!(tracker.latest_time_secs.is_none());
+
+        // Complete SimpleBlock 1 and append BlockGroup (0xA0 -> Block 0xA1) at rel_ts=+500ms (10.500s)
+        let mut block2 = vec![0x81, 0x01, 0xF4, 0x00]; // track=1, rel=500
+        block2.extend_from_slice(&[0xBB; 12]);
+        let bg = ebml_elem(&[0xA0], &ebml_elem(&[0xA1], &block2));
+        tmp.write_all(&sb1[10..]).unwrap();
+        tmp.write_all(&bg).unwrap();
+        tmp.flush().unwrap();
+
+        let len2 = std::fs::metadata(tmp.path()).unwrap().len();
+        tracker.poll(tmp.path(), len2);
+        assert!((tracker.latest_time_secs.unwrap() - 10.5).abs() < 1e-6);
+        assert_eq!(tracker.pos, len2);
     }
 }

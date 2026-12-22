@@ -6,11 +6,17 @@ use crate::signal::{
     run_command_watched_progress, run_pipeline_watched_progress,
 };
 use crate::ui::{Ui, VideoStage};
+use crate::utils::create_temp_file;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use tempfile::NamedTempFile;
+
+/// Bounded byte cap (64 MiB) for the video branch queue in Jetson single-pass demux pipelines.
+/// Prevents `qtdemux` from buffering an entire multi-GB source file into RAM when the audio
+/// branch finishes faster than hardware video encoding.
+const GST_VIDEO_QUEUE_MAX_BYTES: &str = "max-size-bytes=67108864";
 
 /// Per-file live progress reporter passed into full-encode backends.
 #[derive(Clone)]
@@ -89,6 +95,7 @@ struct SlotState {
 pub struct HwSlotPool {
     state: Mutex<SlotState>,
     cvar: Condvar,
+    sample_lock: Mutex<()>,
     ui: Option<Arc<Ui>>,
 }
 
@@ -105,6 +112,7 @@ impl HwSlotPool {
                 limit: slots.max(1),
             }),
             cvar: Condvar::new(),
+            sample_lock: Mutex::new(()),
             ui: None,
         }
     }
@@ -118,8 +126,16 @@ impl HwSlotPool {
                 limit: cap,
             }),
             cvar: Condvar::new(),
+            sample_lock: Mutex::new(()),
             ui: Some(ui),
         }
+    }
+
+    /// Acquire the dedicated single-lane lock for short (~6s) perceptual search samples.
+    /// Decouples fast sample probing from long-running full-encode slots on backends without
+    /// hard consumer session limits (e.g. Jetson NVENC), while serializing concurrent probes.
+    pub fn acquire_sample(&self) -> MutexGuard<'_, ()> {
+        self.sample_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn limit(&self) -> usize {
@@ -295,7 +311,9 @@ impl<'a> Encoder<'a> {
         hw_slots: Option<&HwSlotPool>,
     ) -> Result<u64> {
         let outcome = if self.kind == EncoderType::JetsonGst {
-            // Skip MP4 remux for sample probing; measure Matroska output directly.
+            // Skip MP4 remux for sample probing and use the dedicated sample lane so 6s probes
+            // never stall behind multi-hour full encodes while still serializing probes.
+            let _sample_guard = hw_slots.map(HwSlotPool::acquire_sample);
             self.jetson_encode_video_track(
                 sample_path,
                 sample_info,
@@ -304,7 +322,7 @@ impl<'a> Encoder<'a> {
                 None,
                 params,
                 None,
-                hw_slots,
+                None,
                 None,
             )?
         } else {
@@ -641,16 +659,17 @@ impl<'a> Encoder<'a> {
             qp_p_min, qp_p_max, qp_i_min, qp_i_max, qp_p_min, qp_p_max
         );
 
+        let full_preset_level = match params.preset.to_lowercase().as_str() {
+            "ultrafast" | "superfast" => "1",
+            "veryfast" | "faster" | "fast" => "2",
+            "medium" => "3",
+            "slow" | "slower" | "veryslow" => "4",
+            _ => "2",
+        };
         let preset_level = if params.fast_preview {
-            "2"
+            if full_preset_level == "1" { "1" } else { "2" }
         } else {
-            match params.preset.to_lowercase().as_str() {
-                "ultrafast" | "superfast" => "1",
-                "veryfast" | "faster" | "fast" => "2",
-                "medium" => "3",
-                "slow" | "slower" | "veryslow" => "4",
-                _ => "3",
-            }
+            full_preset_level
         };
 
         let profile = if params.ten_bit && self.caps.jetson_gst_10bit {
@@ -722,6 +741,73 @@ impl<'a> Encoder<'a> {
         }
     }
 
+    fn build_jetson_zerocopy_args(
+        &self,
+        input_path: &Path,
+        demux: &str,
+        parser: &str,
+        out_mkv: &Path,
+        audio_branch: Option<(&[String], &Path)>,
+        params: &EncodeParams,
+    ) -> Vec<String> {
+        let mut args = vec_str(&["-q", "-e", "filesrc"]);
+        args.push(format!("location={}", input_path.to_string_lossy()));
+        args.extend(vec_str(&["!", demux]));
+
+        if audio_branch.is_some() {
+            args.extend(vec_str(&[
+                "name=d",
+                "d.video_0",
+                "!",
+                "queue",
+                "max-size-buffers=0",
+                "max-size-time=0",
+                GST_VIDEO_QUEUE_MAX_BYTES,
+            ]));
+        }
+
+        args.extend(vec_str(&[
+            "!",
+            parser,
+            "!",
+            "nvv4l2decoder",
+            "enable-max-performance=1",
+            "!",
+            "nvvidconv",
+            "!",
+            self.nvmm_caps(params),
+            "!",
+        ]));
+        args.extend(self.build_nvv4l2_enc_args(params));
+        args.extend(vec_str(&[
+            "!",
+            "h265parse",
+            "!",
+            "matroskamux",
+            "!",
+            "filesink",
+            "async=false",
+        ]));
+        args.push(format!("location={}", out_mkv.to_string_lossy()));
+
+        if let Some((abranch, aud_path)) = audio_branch {
+            args.extend(vec_str(&[
+                "d.audio_0",
+                "!",
+                "queue",
+                "max-size-buffers=0",
+                "max-size-time=0",
+                "max-size-bytes=0",
+                "!",
+            ]));
+            args.extend(abranch.iter().cloned());
+            args.extend(vec_str(&["!", "filesink", "async=false"]));
+            args.push(format!("location={}", aud_path.to_string_lossy()));
+        }
+
+        args
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn jetson_run_zerocopy(
         &self,
@@ -736,51 +822,14 @@ impl<'a> Encoder<'a> {
         reporter: Option<&EncodeReporter>,
     ) -> Result<EncodeOutcome> {
         let mut cmd = Command::new("gst-launch-1.0");
-        cmd.args(["-q", "-e", "filesrc"])
-            .arg(format!("location={}", input_path.to_string_lossy()))
-            .args(["!", demux]);
-
-        if audio_branch.is_some() {
-            cmd.args([
-                "name=d",
-                "d.video_0",
-                "!",
-                "queue",
-                "max-size-buffers=0",
-                "max-size-time=0",
-                "max-size-bytes=0",
-            ]);
-        }
-
-        cmd.args([
-            "!",
+        cmd.args(self.build_jetson_zerocopy_args(
+            input_path,
+            demux,
             parser,
-            "!",
-            "nvv4l2decoder",
-            "!",
-            "nvvidconv",
-            "!",
-            self.nvmm_caps(params),
-            "!",
-        ])
-        .args(self.build_nvv4l2_enc_args(params))
-        .args(["!", "h265parse", "!", "matroskamux", "!", "filesink"])
-        .arg(format!("location={}", out_mkv.to_string_lossy()));
-
-        if let Some((abranch, aud_path)) = audio_branch {
-            cmd.args([
-                "d.audio_0",
-                "!",
-                "queue",
-                "max-size-buffers=0",
-                "max-size-time=0",
-                "max-size-bytes=0",
-                "!",
-            ])
-            .args(abranch)
-            .args(["!", "filesink"])
-            .arg(format!("location={}", aud_path.to_string_lossy()));
-        }
+            out_mkv,
+            audio_branch,
+            params,
+        ));
 
         let watchdog = make_watchdog(out_mkv, max_bytes);
         let progress_cb = reporter.map(EncodeReporter::make_progress_cb);
@@ -968,9 +1017,9 @@ impl<'a> Encoder<'a> {
         hw_slots: Option<&HwSlotPool>,
         reporter: Option<&EncodeReporter>,
     ) -> Result<EncodeOutcome> {
-        let tmp_mkv = NamedTempFile::with_suffix(".mkv").context("无法创建临时视频轨文件")?;
+        let tmp_mkv = create_temp_file(".mkv").context("无法创建临时视频轨文件")?;
         let tmp_aud = if info.has_audio && !matches!(audio_plan, AudioPlan::None) {
-            Some(NamedTempFile::with_suffix(".m4a").context("无法创建临时音频轨文件")?)
+            Some(create_temp_file(".m4a").context("无法创建临时音频轨文件")?)
         } else {
             None
         };
@@ -1208,7 +1257,7 @@ pub fn extract_reference_sample(
     info: &VideoInfo,
     has_libx264: bool,
 ) -> Result<ReferenceSample> {
-    let temp = NamedTempFile::with_suffix(".mp4").context("无法创建样本临时文件")?;
+    let temp = create_temp_file(".mp4").context("无法创建样本临时文件")?;
     let dur = info.duration;
     let even_w = (info.width + (info.width % 2)).max(2);
     let even_h = (info.height + (info.height % 2)).max(2);
@@ -1432,6 +1481,39 @@ mod tests {
         assert!(full_args.contains(&"preset-level=3".to_string()));
         assert!(full_args.contains(&"profile=1".to_string()));
         assert!(full_args.contains(&"qp-range=27,29:25,27:27,29".to_string()));
+
+        // Ultrafast preview matches full ultrafast preset instead of slowing down to level 2.
+        let uf_preview =
+            enc.build_nvv4l2_enc_args(&EncodeParams::for_quality(28, "ultrafast", true, true));
+        assert!(uf_preview.contains(&"preset-level=1".to_string()));
+
+        // Zero-copy pipeline bounds video queue to 64 MiB, enables decoder max perf, and sets async=false.
+        let audio_branch = vec_str(&["aacparse", "!", "mp4mux"]);
+        let gst_args = enc.build_jetson_zerocopy_args(
+            Path::new("/in.mp4"),
+            "qtdemux",
+            "h264parse",
+            Path::new("/tmp/v.mkv"),
+            Some((audio_branch.as_slice(), Path::new("/tmp/a.m4a"))),
+            &EncodeParams::for_quality(28, "fast", true, false),
+        );
+        assert!(gst_args.contains(&GST_VIDEO_QUEUE_MAX_BYTES.to_string()));
+        assert!(gst_args.windows(2).any(|w| w == ["nvv4l2decoder", "enable-max-performance=1"]));
+        assert_eq!(
+            gst_args
+                .windows(2)
+                .filter(|w| *w == ["filesink", "async=false"])
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn hw_slot_pool_sample_lane_does_not_block_behind_full_encode() {
+        let pool = HwSlotPool::new(1);
+        let _full_permit = pool.acquire();
+        // Dedicated sample lock remains acquirable even while all full-encode slots are busy.
+        let _sample_guard = pool.acquire_sample();
     }
 
     #[test]

@@ -2,6 +2,7 @@
 pub const DEFAULT_GPU_HW_CONCURRENT: usize = 4;
 pub const MAX_AUTO_GPU_CONCURRENT: usize = 8;
 pub const DEFAULT_HW_CONCURRENT: usize = 2;
+pub const DEFAULT_JETSON_HW_CONCURRENT: usize = 1;
 
 /// Video encoder backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,16 @@ impl EncoderType {
     /// (leaving CPU cores free for concurrent image encoding and XPSNR evaluation).
     pub fn is_hardware(self) -> bool {
         !matches!(self, Self::Cpu)
+    }
+
+    /// Recommended default preset when `--preset auto` is used.
+    /// Jetson Orin NVENC shows a ~3.8x throughput cliff at `MediumPreset` (level 3)
+    /// for negligible quality gain, so `fast` (`FastPreset`, level 2) is optimal.
+    pub fn default_preset(self) -> &'static str {
+        match self {
+            Self::JetsonGst => "fast",
+            _ => "medium",
+        }
     }
 }
 

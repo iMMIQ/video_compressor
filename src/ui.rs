@@ -125,7 +125,11 @@ impl VideoStage {
                 if let Some(sp) = speed
                     && *sp > 0.0
                 {
-                    parts.push(format!("{:.1}x", sp));
+                    if *sp < 1.0 {
+                        parts.push(format!("{:.2}x", sp));
+                    } else {
+                        parts.push(format!("{:.1}x", sp));
+                    }
                 }
                 if *written_bytes > 0 {
                     if let Some(pred) = predicted_bytes
@@ -290,6 +294,7 @@ pub struct StartupBanner<'a> {
     pub audio_label: String,
     pub force: bool,
     pub pipeline_label: String,
+    pub temp_dir_label: Option<String>,
     pub cache_label: Option<String>,
     pub dry_run: bool,
 }
@@ -574,16 +579,24 @@ impl Ui {
             force_tag
         ));
 
-        let last_branch = if info.cache_label.is_some() {
-            "├─"
-        } else {
-            "└─"
-        };
+        let has_tail = info.temp_dir_label.is_some() || info.cache_label.is_some();
         write_stdout_line(&format!(
             "{} 运行模式: {}",
-            s.dim(last_branch),
+            s.dim(if has_tail { "├─" } else { "└─" }),
             info.pipeline_label
         ));
+
+        if let Some(temp_dir) = &info.temp_dir_label {
+            write_stdout_line(&format!(
+                "{} 临时目录: {}",
+                s.dim(if info.cache_label.is_some() {
+                    "├─"
+                } else {
+                    "└─"
+                }),
+                temp_dir
+            ));
+        }
 
         if let Some(cache) = &info.cache_label {
             write_stdout_line(&format!("{} 增量缓存: {}", s.dim("└─"), cache));
@@ -1081,6 +1094,17 @@ mod tests {
         assert!(with_pct.contains("3.2x"));
         assert!(with_pct.contains("100.00 MB"));
         assert!(with_pct.contains("剩 ~35.0s"));
+
+        let slow_pct = VideoStage::Encoding {
+            percent: Some(59.4),
+            speed: Some(0.23),
+            written_bytes: 2 * 1024 * 1024 * 1024,
+            predicted_bytes: None,
+            eta_secs: Some(3600.0),
+        }
+        .format_short(1, 1);
+        assert!(slow_pct.contains("59.4%"));
+        assert!(slow_pct.contains("0.23x"));
 
         let bytes_only = VideoStage::Encoding {
             percent: None,

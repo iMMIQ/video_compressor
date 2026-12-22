@@ -6,7 +6,33 @@ use filetime::{FileTime, set_file_times};
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tempfile::NamedTempFile;
+
+static CUSTOM_TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Configure an explicit directory for local temporary / NFS staging files (`--temp-dir`).
+pub fn configure_temp_dir(dir: PathBuf) -> Result<()> {
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("无法创建临时目录: {}", dir.display()))?;
+    let _ = CUSTOM_TEMP_DIR.set(dir);
+    Ok(())
+}
+
+/// Active directory for local temporary files (`--temp-dir` if set, otherwise `std::env::temp_dir()` / `$TMPDIR`).
+pub fn staging_temp_dir() -> PathBuf {
+    CUSTOM_TEMP_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Create a temporary file with the given suffix inside `staging_temp_dir()`.
+pub fn create_temp_file(suffix: &str) -> Result<NamedTempFile> {
+    let dir = staging_temp_dir();
+    NamedTempFile::with_suffix_in(suffix, &dir)
+        .with_context(|| format!("无法在临时目录 {} 创建临时文件", dir.display()))
+}
 
 /// Format bytes to human readable string.
 pub fn format_size(bytes: u64) -> String {

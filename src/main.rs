@@ -16,8 +16,8 @@ mod webp_mux;
 use anyhow::Result;
 use clap::Parser;
 use config::{
-    DEFAULT_GPU_HW_CONCURRENT, DEFAULT_HW_CONCURRENT, EncoderConfig, EncoderType,
-    HardwareCapabilities, MAX_AUTO_GPU_CONCURRENT, VideoConfig,
+    DEFAULT_GPU_HW_CONCURRENT, DEFAULT_HW_CONCURRENT, DEFAULT_JETSON_HW_CONCURRENT, EncoderConfig,
+    EncoderType, HardwareCapabilities, MAX_AUTO_GPU_CONCURRENT, VideoConfig,
 };
 use crossbeam_channel::{Receiver, bounded, unbounded};
 use ffmpeg::{check_ffmpeg, detect_hardware_capabilities, parse_encoder_arg, resolve_encoder_type};
@@ -32,7 +32,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use ui::{StartupBanner, Ui, UiConfig};
-use utils::{format_duration, get_image_output_path, get_output_path, is_network_filesystem};
+use utils::{
+    configure_temp_dir, format_duration, get_image_output_path, get_output_path,
+    is_network_filesystem, staging_temp_dir,
+};
 
 /// Video & image compression tool - hardware-accelerated perceptual H.265 compression & WebP conversion
 #[derive(Parser, Debug)]
@@ -54,8 +57,8 @@ struct Args {
     #[arg(long, default_value = "42.0")]
     target_xpsnr: f64,
 
-    /// Video encoder preset (e.g., fast, medium, slow, or NVENC p1-p7)
-    #[arg(long, default_value = "medium")]
+    /// Video encoder preset (auto: fast on Jetson, medium elsewhere; or ultrafast/fast/medium/slow/p1-p7)
+    #[arg(long, default_value = "auto")]
     preset: String,
 
     /// Video encoder type (auto, gpu, jetson, jetson-gst, qsv, vaapi, amf, videotoolbox, cpu)
@@ -71,13 +74,17 @@ struct Args {
     #[arg(long, default_value = "false")]
     dry_run: bool,
 
-    /// Max concurrent jobs (0 = auto: GPU 4/card up to 8, Jetson/HW 2, CPU 1, images min(cpus, 8))
+    /// Max concurrent jobs (0 = auto: GPU 4/card up to 8, Jetson 1, other HW 2, CPU 1, images min(cpus, 8))
     #[arg(short, long, default_value = "0")]
     jobs: usize,
 
     /// Force serial processing (disable parallel encoding & concurrent image pipeline)
     #[arg(long, default_value = "false")]
     serial: bool,
+
+    /// Optional directory for local temporary and NFS staging files (defaults to $TMPDIR / system temp dir)
+    #[arg(long)]
+    temp_dir: Option<PathBuf>,
 
     /// Log verbosity level (quiet, info, debug)
     #[arg(long, default_value = "info")]
@@ -154,19 +161,20 @@ fn resolve_video_jobs(
         EncoderType::Gpu => {
             (caps.nvenc_gpu_count.max(1) * DEFAULT_GPU_HW_CONCURRENT).min(MAX_AUTO_GPU_CONCURRENT)
         }
+        EncoderType::JetsonGst => DEFAULT_JETSON_HW_CONCURRENT,
         EncoderType::Cpu => 1,
         _ => DEFAULT_HW_CONCURRENT,
     }
 }
 
-fn build_cache_fingerprint(encoder_type: EncoderType, args: &Args) -> String {
+fn build_cache_fingerprint(encoder_type: EncoderType, resolved_preset: &str, args: &Args) -> String {
     format!(
         "v2|enc={}|xpsnr={:.1}|min={}|maxq={}|preset={}|audio={}|force={}",
         encoder_type.short_id(),
         args.target_xpsnr,
         args.min_compression_ratio,
         args.max_crf,
-        args.preset,
+        resolved_preset,
         args.audio_bitrate,
         args.force as u8
     )
@@ -252,10 +260,19 @@ fn main() -> Result<()> {
         anyhow::bail!("输入目录不存在: {}", args.input.display());
     }
 
+    if let Some(ref temp_dir) = args.temp_dir {
+        configure_temp_dir(temp_dir.clone())?;
+    }
+
     let requested_encoder = parse_encoder_arg(&args.encoder)?;
     let capabilities = detect_hardware_capabilities(requested_encoder)?;
     let (encoder_type, auto_cpu_fallback) = resolve_encoder_type(requested_encoder, &capabilities);
     let runtime_info = check_ffmpeg(encoder_type, &capabilities)?;
+    let resolved_preset = if args.preset.eq_ignore_ascii_case("auto") {
+        encoder_type.default_preset().to_string()
+    } else {
+        args.preset.clone()
+    };
 
     let video_jobs = resolve_video_jobs(encoder_type, &capabilities, args.jobs, args.serial);
     let concurrent_images = encoder_type.is_hardware() && !args.serial;
@@ -267,7 +284,7 @@ fn main() -> Result<()> {
         Some(path) => {
             let cache = StateCache::open_with_fingerprint(
                 path,
-                build_cache_fingerprint(encoder_type, &args),
+                build_cache_fingerprint(encoder_type, &resolved_preset, &args),
             )?;
             Some(Arc::new(cache))
         }
@@ -315,10 +332,20 @@ fn main() -> Result<()> {
         format!("{} ({} 条已加载)", p.display(), len)
     });
 
+    let is_net_fs = is_network_filesystem(&args.input);
+    let temp_dir_label = (args.temp_dir.is_some() || is_net_fs || encoder_type == EncoderType::JetsonGst)
+        .then(|| staging_temp_dir().display().to_string());
+
+    let preset_display = if args.preset.eq_ignore_ascii_case("auto") {
+        format!("{} (自动)", resolved_preset)
+    } else {
+        resolved_preset.clone()
+    };
+
     ui.print_startup_banner(&StartupBanner {
         version: env!("CARGO_PKG_VERSION"),
         input_display: args.input.display().to_string(),
-        is_network_fs: is_network_filesystem(&args.input),
+        is_network_fs: is_net_fs,
         ffmpeg_version: &runtime_info.ffmpeg_version,
         encoder_label: encoder_type.display_name().to_string(),
         encoder_detail: runtime_info.encoder_detail,
@@ -327,10 +354,11 @@ fn main() -> Result<()> {
         target_xpsnr: args.target_xpsnr,
         max_crf: args.max_crf,
         min_compression_ratio: args.min_compression_ratio,
-        preset: &args.preset,
+        preset: &preset_display,
         audio_label,
         force: args.force,
         pipeline_label,
+        temp_dir_label,
         cache_label,
         dry_run: args.dry_run,
     });
@@ -398,7 +426,7 @@ fn main() -> Result<()> {
         video: VideoConfig {
             encoder: EncoderConfig {
                 encoder_type,
-                preset: args.preset,
+                preset: resolved_preset,
                 capabilities,
                 target_xpsnr: args.target_xpsnr,
             },

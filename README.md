@@ -76,10 +76,11 @@ make musl
 | `--target-xpsnr` | 目标感知质量阈值 (dB，推荐 41.0~43.5) | `42.0` |
 | `--max-crf` | 感知搜索允许的最高质量步进上限 (CRF/CQ/QP) | `34` |
 | `--min-compression-ratio` | 最小净节省比例 (%)；同时硬保证输出严格小于原片 | `15` |
-| `--preset` | 编码预设 (`fast`/`medium`/`slow`/`p1`..`p7`) | `medium` |
+| `--preset` | 编码预设 (`auto`: Jetson 默认 `fast`，其余 `medium`；或 `ultrafast`/`fast`/`medium`/`slow`/`p1`..`p7`) | `auto` |
 | `-a, --audio-bitrate` | 音频目标码率 (kbps)，`0` 强制直拷；兼容且码率未超标时自动直拷 | `128` |
-| `-j, --jobs` | 最大硬件并发数 (`0`=自动：桌面GPU每卡4路至8，Jetson/HW为2，CPU为1) | `0` |
+| `-j, --jobs` | 最大硬件并发数 (`0`=自动：桌面GPU每卡4路至8，Jetson为1，其他HW为2，CPU为1) | `0` |
 | `--serial` | 强制串行处理 | `false` |
+| `--temp-dir` | 本地临时/NFS 暂存目录（默认读取 `$TMPDIR` / 系统临时目录） | 系统默认 |
 | `--dry-run` | 仅扫描不执行 | `false` |
 | `--log-level` | 日志级别 (`quiet`/`info`/`debug`) | `info` |
 | `-q, --quiet` | 静默模式（`--log-level quiet` 快捷方式；错误仍输出到 stderr） | `false` |

@@ -11,8 +11,9 @@ use crate::model::{FileStats, ProcessResult, savings_percent};
 use crate::state::StateCache;
 use crate::ui::{Ui, VideoStage};
 use crate::utils::{
-    atomic_replace_from_temp, available_space_bytes, copy_file_to_temp, create_temp_in_same_dir,
-    format_size, get_output_path, is_network_filesystem, preflight_media_file,
+    atomic_replace_from_temp, available_space_bytes, copy_file_to_temp, create_temp_file,
+    create_temp_in_same_dir, format_size, get_output_path, is_network_filesystem,
+    preflight_media_file, staging_temp_dir,
 };
 use anyhow::{Context, Result};
 use std::cell::Cell;
@@ -178,8 +179,8 @@ impl SearchCtx<'_> {
             );
         }
 
-        let tmp = NamedTempFile::with_suffix(self.encoder.sample_extension())
-            .context("无法创建样本编码临时文件")?;
+        let tmp =
+            create_temp_file(self.encoder.sample_extension()).context("无法创建样本编码临时文件")?;
 
         let mut params = EncodeParams::for_quality(q, self.preset, self.ten_bit, true);
         params.gpu_index = self.gpu_index;
@@ -338,16 +339,18 @@ fn create_encode_temp(
     let needed_local = predicted_bytes
         .saturating_mul(2)
         .saturating_add(1024 * 1024 * 1024);
+    let temp_dir = staging_temp_dir();
     let use_local_staging = is_network_filesystem(output_path)
-        && available_space_bytes(&std::env::temp_dir()).is_some_and(|avail| avail >= needed_local);
+        && available_space_bytes(&temp_dir).is_some_and(|avail| avail >= needed_local);
 
     if use_local_staging {
         log_debug(&format!(
-            "[{}] NFS优化: 本地临时盘空间充足，+faststart 与校验将在本地暂存后单次顺序回写",
-            tag
+            "[{}] NFS优化: 本地临时盘({})空间充足，+faststart 与校验将在本地暂存后单次顺序回写",
+            tag,
+            temp_dir.display()
         ));
         Ok((
-            NamedTempFile::with_suffix(".mp4").context("无法在本地临时目录创建暂存MP4")?,
+            create_temp_file(".mp4").context("无法在本地临时目录创建暂存MP4")?,
             true,
         ))
     } else {
